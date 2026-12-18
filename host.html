@@ -60,6 +60,7 @@
   let imports = [];
   let navBusy = false, drawerOpen = false;
   let ytPlayer = null, mediaTimer = null, ytPromise = null;
+  let spCtl = null, spApi = null, spPromise = null;
   const joinUrl = new URL('play.html', location.href.split('#')[0].split('?')[0]).href;
 
   function toast(msg, kind) {
@@ -382,17 +383,109 @@
   function unmountMedia() {
     clearTimeout(mediaTimer);
     if (ytPlayer) { try { ytPlayer.destroy(); } catch (e) { /* */ } ytPlayer = null; }
+    if (spCtl) { try { spCtl.destroy(); } catch (e) { /* */ } spCtl = null; }
   }
+  /* ---------- Spotify: verborgen speler met eigen knoppen ---------- */
+  function loadSpotifyAPI() {
+    if (spApi) return Promise.resolve(spApi);
+    if (!spPromise) {
+      spPromise = new Promise(function (resolve, reject) {
+        const timer = setTimeout(function () { reject(new Error('timeout')); }, 12000);
+        window.onSpotifyIframeApiReady = function (api) { clearTimeout(timer); spApi = api; resolve(api); };
+        const sc = document.createElement('script');
+        sc.src = 'https://open.spotify.com/embed/iframe-api/v1';
+        sc.async = true;
+        sc.onerror = function () { clearTimeout(timer); reject(new Error('geblokkeerd')); };
+        document.head.appendChild(sc);
+      });
+    }
+    return spPromise;
+  }
+
+  function mountSpotify(host, q, m, reveal) {
+    const start = q.start_sec || 0;
+    const limit = q.play_sec || 0;
+    const uri = 'spotify:' + m.type + ':' + m.id;
+    host.innerHTML = '<div class="media"><div class="sp-wrap' + (reveal ? ' wide' : '') + '" id="spWrap"><div id="spHolder"></div>' +
+      (reveal ? '' : '<div class="yt-cover" id="spCover"><div class="eq paused" id="eq"><i></i><i></i><i></i><i></i><i></i></div><div>🎵 Luister goed…</div></div>') + '</div>' +
+      '<div class="mediabar"><button type="button" class="btn teal" id="mPlay">▶ Afspelen' + (limit ? ' (' + limit + ' sec)' : '') + '</button>' +
+      '<button type="button" class="btn ghost" id="mPause">⏸ Pauze</button>' +
+      (limit ? '<button type="button" class="btn ghost" id="mMore">⏯ Doorspelen</button>' : '') +
+      (reveal ? '' : '<button type="button" class="btn ghost small" id="mPeek">👁 Toon speler</button>') + '</div>' +
+      '<div class="warn" id="mInfo">Spotify-speler laden…</div></div>';
+    const setInfo = function (t) { const el = document.getElementById('mInfo'); if (el) el.textContent = t; };
+    let ctl = null, paused = true, needSeek = false, watchdog = null;
+    const stopTimer = function () { clearTimeout(mediaTimer); };
+    const armTimer = function () {
+      stopTimer();
+      if (limit) mediaTimer = setTimeout(function () { try { ctl.pause(); } catch (e) { /* */ } }, limit * 1000);
+    };
+
+    loadSpotifyAPI().then(function (api) {
+      const holder = document.getElementById('spHolder');
+      if (!holder) return; // intussen naar een andere stap gegaan
+      api.createController(holder, { uri: uri, width: '100%', height: 152 }, function (c) {
+        if (!document.getElementById('spWrap')) { try { c.destroy(); } catch (e) { /* */ } return; }
+        ctl = c; spCtl = c;
+        c.addListener('ready', function () { setInfo(''); });
+        c.addListener('playback_update', function (e) {
+          const d = (e && e.data) || {};
+          paused = !!d.isPaused;
+          const eq = document.getElementById('eq');
+          if (eq) eq.classList.toggle('paused', paused);
+          if (!paused) {
+            clearTimeout(watchdog);
+            setInfo('');
+            if (needSeek) {
+              needSeek = false;
+              const pos = (Number(d.position) || 0) / 1000;
+              if (Math.abs(pos - start) > 1.5) { try { c.seek(start); } catch (e2) { /* */ } }
+              armTimer();
+            }
+          }
+        });
+      });
+    }).catch(function () {
+      setInfo('⚠️ Spotify-speler kon niet laden. Controleer je internet, ververs de pagina en probeer opnieuw.');
+    });
+
+    document.getElementById('mPlay').onclick = function () {
+      if (!ctl) { setInfo('Speler wordt nog geladen… probeer zo opnieuw.'); return; }
+      stopTimer();
+      if (!paused) { try { ctl.seek(start); } catch (e) { /* */ } armTimer(); return; } // speelt al: opnieuw vanaf start
+      needSeek = true;
+      try { (ctl.play || ctl.resume).call(ctl); } catch (e) { /* */ }
+      clearTimeout(watchdog);
+      watchdog = setTimeout(function () {
+        if (paused) setInfo('Start het niet? Klik op "Toon speler" en druk zelf op play in de speler (titel en artiest worden dan zichtbaar).');
+      }, 4000);
+    };
+    document.getElementById('mPause').onclick = function () {
+      if (!ctl) return;
+      stopTimer(); needSeek = false;
+      try { ctl.pause(); } catch (e) { try { ctl.togglePlay(); } catch (e2) { /* */ } }
+    };
+    const more = document.getElementById('mMore');
+    if (more) more.onclick = function () {
+      if (!ctl) return;
+      stopTimer(); needSeek = false;
+      try { ctl.resume(); } catch (e) { try { ctl.play(); } catch (e2) { /* */ } }
+    };
+    const peek = document.getElementById('mPeek');
+    if (peek) peek.onclick = function () {
+      const cv = document.getElementById('spCover');
+      if (!cv) return;
+      const nowHidden = cv.classList.toggle('hidden');
+      peek.textContent = nowHidden ? '🙈 Verberg speler' : '👁 Toon speler';
+    };
+  }
+
   function mountMedia(q, reveal) {
     const host = document.getElementById('mediaHost');
     if (!host) return;
     const m = PQ.parseMedia(q.media_url);
     if (!m) { host.innerHTML = '<div class="warn">⚠️ Media-link niet herkend: ' + esc(q.media_url) + '</div>'; return; }
-    if (m.kind === 'spotify') {
-      host.innerHTML = '<div class="media"><iframe class="spotify" src="' + esc(m.embed) + '" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy"></iframe>' +
-        (reveal ? '' : '<div class="warn">Let op: Spotify toont titel en artiest in de speler. Log in bij Spotify in deze browser voor hele nummers (anders 30 sec).</div>') + '</div>';
-      return;
-    }
+    if (m.kind === 'spotify') { mountSpotify(host, q, m, reveal); return; }
     if (m.kind === 'audio') {
       host.innerHTML = '<div class="media"><audio controls src="' + esc(m.url) + '"></audio></div>';
       return;

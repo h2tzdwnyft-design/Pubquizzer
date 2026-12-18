@@ -201,6 +201,12 @@ body.host.quiz #view { padding: 1.2rem 2rem 7.5rem; max-width: none; }
 .media audio { width: 100%; }
 .warn { font-size: .9rem; opacity: .85; margin-top: .4rem; }
 
+/* Spotify (verborgen speler) */
+.sp-wrap { position: relative; width: 320px; height: 152px; margin: 0 auto; border-radius: 18px; overflow: hidden; background: #121212; }
+.sp-wrap.wide { width: min(640px, 92vw); }
+.sp-wrap iframe { position: absolute; inset: 0; width: 100% !important; height: 100% !important; border: 0; }
+.sp-wrap .yt-cover { z-index: 2; }
+
 /* besturingsbalk */
 #controls {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; display: flex; gap: .8rem; align-items: center; justify-content: center; flex-wrap: wrap;

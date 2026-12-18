@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Pubquizzer – speler</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#1b1464">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Pubquizzer">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="play">
+<div id="app"><div class="spinner"></div></div>
+<div id="confetti" class="confetti hidden"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="config.js"></script>
+<script src="common.js"></script>
+<script>
+(function () {
+  'use strict';
+  const app = document.getElementById('app');
+  const sb = PQ.client();
+  if (!sb) { app.innerHTML = PQ.setupMissingHTML(); return; }
+  const esc = PQ.esc;
+  const LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
+
+  let team = null;
+  try { team = JSON.parse(localStorage.getItem('pq_team') || 'null'); } catch (e) { team = null; }
+  let game = null, curQ = null, curRound = null, myAns = null;
+  let teams = [], grades = [], qList = [];
+  let online = true, busy = false, lastHtml = '', lastKey = '', saveTimer = null, joinMsg = '';
+
+  function setTeam(t) {
+    team = t;
+    if (t) localStorage.setItem('pq_team', JSON.stringify(t)); else localStorage.removeItem('pq_team');
+  }
+
+  /* ---------- gegevens ophalen ---------- */
+  async function refresh() {
+    if (busy) return;
+    busy = true;
+    try {
+      const g = await sb.from('pq_game').select('*').eq('id', 1).maybeSingle();
+      if (g.error) throw g.error;
+      if (!g.data) throw new Error('Database is nog niet ingesteld (voer supabase_setup.sql uit).');
+      const prevUpdated = game && game.updated_at;
+      game = g.data;
+      const changed = prevUpdated !== game.updated_at;
+
+      if (game.question_id) {
+        if (!curQ || curQ.id !== game.question_id) {
+          const q = await sb.from('pq_questions').select('*').eq('id', game.question_id).maybeSingle();
+          curQ = q.data || null; myAns = null;
+        }
+        if (team && curQ && (changed || !myAns || game.phase === 'reveal')) {
+          const a = await sb.from('pq_answers').select('*').eq('team_id', team.id).eq('question_id', game.question_id).maybeSingle();
+          if (!(game.phase === 'question' && myAns && !changed)) myAns = a.data || myAns || null;
+        }
+      } else { curQ = null; myAns = null; }
+
+      if (game.round_id) {
+        if (!curRound || curRound.id !== game.round_id) {
+          const r = await sb.from('pq_rounds').select('*').eq('id', game.round_id).maybeSingle();
+          curRound = r.data || null;
+        }
+      } else curRound = null;
+
+      if (['lobby', 'reveal', 'scores', 'final'].indexOf(game.phase) >= 0 || team) {
+        const [t, gr] = await Promise.all([
+          sb.from('pq_teams').select('id,name').order('created_at'),
+          sb.from('pq_grades').select('team_id,question_id,score')
+        ]);
+        if (!t.error) teams = t.data || [];
+        if (!gr.error) grades = gr.data || [];
+        if (!t.error && team && !teams.some(function (x) { return x.id === team.id; })) { setTeam(null); myAns = null; }
+      }
+      if ((game.phase === 'scores' || game.phase === 'final') && !qList.length || game.phase === 'scores') {
+        const ql = await sb.from('pq_questions').select('id,round_id');
+        if (!ql.error) qList = ql.data || [];
+      }
+      online = true;
+    } catch (e) {
+      online = false;
+      console.warn(e);
+      if (!game) { app.innerHTML = '<div class="card center"><h2>Geen verbinding</h2><p>' + esc(e.message || e) + '</p></div>'; busy = false; return; }
+    }
+    busy = false;
+    render();
+  }
+
+  /* ---------- weergave ---------- */
+  function myTotal() {
+    if (!team) return 0;
+    return grades.filter(function (g) { return g.team_id === team.id; }).reduce(function (s, g) { return s + (Number(g.score) || 0); }, 0);
+  }
+
+  function header() {
+    return '<div class="bar"><div>' + PQ.logoHTML('mid') + '</div>' +
+      '<div class="team"><span class="dot ' + (online ? '' : 'off') + '"></span>' + esc(team.name) + '</div>' +
+      '<div><span class="pill pts">' + PQ.fmt(myTotal()) + ' pt</span></div></div>';
+  }
+
+  function joinHTML() {
+    return '<div class="center" style="padding-top:6vh">' + PQ.logoHTML('big') + '<p class="sub" style="margin:.3em 0 1.4rem">Oudejaars pubquiz 🎉</p></div>' +
+      '<div class="card"><h2>Doe mee!</h2>' +
+      '<label class="lbl" for="teamname">Kies een teamnaam (of je eigen naam)</label>' +
+      '<input id="teamname" type="text" maxlength="30" autocomplete="off" placeholder="bijv. De Quizzlies">' +
+      '<div class="status err">' + esc(joinMsg) + '</div>' +
+      '<button class="btn teal block" data-action="join" style="margin-top:.6rem">Aanmelden</button></div>';
+  }
+
+  function lobbyHTML() {
+    return header() + '<div class="card center"><h2>Welkom, ' + esc(team.name) + '! 🎈</h2><p>De quiz begint zo. Houd deze pagina open.</p><div class="spinner" style="border-color:#e6e3ff;border-top-color:#ff3d8b"></div></div>' +
+      '<div class="card dark"><h3>Teams (' + teams.length + ')</h3><div class="chips" style="justify-content:flex-start">' +
+      teams.map(function (t) { return '<span class="chip">' + esc(t.name) + '</span>'; }).join('') + '</div>' +
+      '<button class="btn ghost small" data-action="leave">Ander team kiezen</button></div>';
+  }
+
+  function roundHTML() {
+    return header() + '<div class="card center"><h2>' + esc(curRound ? curRound.name : 'Nieuwe ronde') + '</h2>' +
+      (curRound && curRound.description ? '<p>' + esc(curRound.description) + '</p>' : '') +
+      '<p class="muted" style="color:#6b6a8f">Kijk naar het hostscherm…</p></div>';
+  }
+
+  function questionHTML() {
+    const q = curQ;
+    if (!q) return header() + '<div class="card center"><div class="spinner"></div></div>';
+    let body = '';
+    if (q.qtype === 'mc') {
+      const sel = myAns ? String(myAns.answer1 || '').toUpperCase() : '';
+      body = '<div class="opts">' + (q.options || []).map(function (o, i) {
+        const L = LETTERS[i];
+        return '<button type="button" class="opt ' + L + (sel === L ? ' sel' : '') + '" data-action="mc" data-letter="' + L + '"><b>' + L + '</b><span>' + esc(o) + '</span></button>';
+      }).join('') + '</div>';
+    } else if (q.qtype === 'two') {
+      body = '<label class="lbl" for="a1">' + esc(q.label1 || 'Antwoord 1') + '</label>' +
+        '<input id="a1" type="text" autocomplete="off" autocapitalize="sentences" value="' + esc(myAns ? myAns.answer1 : '') + '">' +
+        '<label class="lbl" for="a2">' + esc(q.label2 || 'Antwoord 2') + '</label>' +
+        '<input id="a2" type="text" autocomplete="off" autocapitalize="sentences" value="' + esc(myAns ? myAns.answer2 : '') + '">' +
+        '<button class="btn teal block" data-action="send" style="margin-top:1rem">Antwoord versturen</button>';
+    } else {
+      body = '<label class="lbl" for="a1">Jullie antwoord</label>' +
+        '<input id="a1" type="text" autocomplete="off" autocapitalize="sentences" value="' + esc(myAns ? myAns.answer1 : '') + '">' +
+        '<button class="btn teal block" data-action="send" style="margin-top:1rem">Antwoord versturen</button>';
+    }
+    return header() + '<div class="card">' +
+      '<span class="pill" style="background:#ece8ff;color:#14123a">' + esc(curRound ? curRound.name : '') + ' · vraag ' + esc(q.pos) + '</span>' +
+      '<span class="pill pts">' + PQ.fmt(PQ.maxPoints(q)) + ' pt</span>' +
+      '<div class="q-text">' + esc(q.question) + '</div>' +
+      (q.image_url ? '<img class="qimg" alt="" src="' + esc(q.image_url) + '">' : '') +
+      (q.media_url ? '<p class="center" style="color:#6b6a8f">🎵 Luister naar het hostscherm</p>' : '') +
+      body +
+      '<div class="status" id="status" aria-live="polite">' + (myAns && (myAns.answer1 || myAns.answer2) ? '✓ Antwoord staat erin – je kunt het nog aanpassen.' : '') + '</div></div>';
+  }
+
+  function revealHTML() {
+    const q = curQ;
+    if (!q) return header() + '<div class="card center"><div class="spinner"></div></div>';
+    if (!game.reveal) {
+      return header() + '<div class="card center"><h2>Antwoorden worden nagekeken…</h2><div class="spinner" style="border-color:#e6e3ff;border-top-color:#ff3d8b"></div></div>';
+    }
+    const gr = grades.find(function (g) { return g.team_id === team.id && g.question_id === q.id; });
+    const sc = gr ? Number(gr.score) || 0 : 0;
+    const lines = (game.reveal.lines || []).map(function (l) {
+      return '<div class="answer-box"><div class="k">' + esc(l.label || 'Juiste antwoord') + '</div><div class="v">' + esc(l.text) + '</div></div>';
+    }).join('');
+    let mine = '';
+    if (myAns && (myAns.answer1 || myAns.answer2)) {
+      let a1 = myAns.answer1 || '', a2 = myAns.answer2 || '';
+      if (q.qtype === 'mc' && a1) { const i = LETTERS.indexOf(String(a1).toUpperCase()); a1 = a1 + (q.options && q.options[i] ? ' – ' + q.options[i] : ''); }
+      mine = '<div class="answer-box" style="background:#fff4c7"><div class="k">Jullie antwoord</div><div class="v">' + esc(a1) + (q.qtype === 'two' ? ' / ' + esc(a2) : '') + '</div></div>';
+    } else mine = '<div class="answer-box"><div class="k">Jullie antwoord</div><div class="v">(niets ingevuld)</div></div>';
+    return header() + '<div class="card"><div class="q-text" style="font-size:1.1rem">' + esc(q.question) + '</div>' +
+      '<div class="result ' + (sc > 0 ? 'good' : 'none') + '">' + (sc > 0 ? '🎉 +' + PQ.fmt(sc) + ' punt' + (sc === 1 ? '' : 'en') : '😅 Helaas, 0 punten') + '</div>' +
+      lines + mine + (game.reveal.note ? '<p style="color:#6b6a8f">ℹ️ ' + esc(game.reveal.note) + '</p>' : '') + '</div>';
+  }
+
+  function boardHTML(title, ids) {
+    const rk = PQ.ranking(teams, grades);
+    const rr = ids ? PQ.ranking(teams, grades, ids) : null;
+    const roundScore = {};
+    if (rr) rr.forEach(function (e) { roundScore[e.team.id] = e.total; });
+    return '<div class="card dark"><h2>' + esc(title) + '</h2><ol class="board">' + rk.map(function (e) {
+      return '<li class="' + (team && e.team.id === team.id ? 'me' : '') + '"><span class="rk">' + e.rank + '</span><span>' + esc(e.team.name) + '</span>' +
+        '<span class="sc">' + (rr ? '<small>+' + PQ.fmt(roundScore[e.team.id] || 0) + '</small>' : '') + PQ.fmt(e.total) + '</span></li>';
+    }).join('') + '</ol></div>';
+  }
+
+  function scoresHTML() {
+    const ids = new Set(qList.filter(function (q) { return q.round_id === game.round_id; }).map(function (q) { return q.id; }));
+    return header() + boardHTML('Tussenstand' + (curRound ? ' na ' + curRound.name : ''), ids);
+  }
+
+  function finalHTML() {
+    const rk = PQ.ranking(teams, grades);
+    const mine = rk.find(function (e) { return team && e.team.id === team.id; });
+    return header() + '<div class="card center"><h2>🏆 Eindstand</h2>' +
+      (mine ? '<p style="font-size:1.3rem;font-weight:800">Jullie worden <span style="color:#ff3d8b">#' + mine.rank + '</span> met ' + PQ.fmt(mine.total) + ' punten!</p>' : '') + '</div>' +
+      boardHTML('Eindklassement');
+  }
+
+  function render() {
+    if (!game) return;
+    if (!team) {
+      const key = 'join';
+      if (lastKey !== key) { app.innerHTML = joinHTML(); lastKey = key; lastHtml = ''; }
+      return;
+    }
+    // Bij een open vraag tekenen we alleen opnieuw als de vraag wisselt (anders raak je je invoer kwijt)
+    if (game.phase === 'question') {
+      const key = 'q:' + game.question_id + ':' + team.id;
+      if (lastKey === key) return;
+      lastKey = key; lastHtml = '';
+      app.innerHTML = questionHTML();
+      return;
+    }
+    let html;
+    switch (game.phase) {
+      case 'lobby': html = lobbyHTML(); break;
+      case 'round': html = roundHTML(); break;
+      case 'reveal': html = revealHTML(); break;
+      case 'scores': html = scoresHTML(); break;
+      case 'final': html = finalHTML(); break;
+      default: html = lobbyHTML();
+    }
+    const key = 'p:' + game.phase + ':' + (game.question_id || '') + ':' + (game.round_id || '');
+    if (html !== lastHtml || key !== lastKey) {
+      app.innerHTML = html; lastHtml = html; lastKey = key;
+      window.scrollTo(0, 0);
+      const cf = document.getElementById('confetti');
+      if (game.phase === 'final') { PQ.confetti(cf, 40); cf.classList.remove('hidden'); } else cf.classList.add('hidden');
+    }
+  }
+
+  /* ---------- acties ---------- */
+  async function join() {
+    const input = document.getElementById('teamname');
+    const name = (input.value || '').trim();
+    if (!name) { joinMsg = 'Vul een naam in.'; lastKey = ''; render(); return; }
+    const id = PQ.uuid();
+    const ins = await sb.from('pq_teams').insert({ id: id, name: name });
+    if (ins.error) {
+      if (ins.error.code === '23505') {
+        const ex = await sb.from('pq_teams').select('id,name').ilike('name', name.replace(/[%_]/g, '\\$&')).maybeSingle();
+        if (ex.data && confirm('De naam "' + ex.data.name + '" bestaat al. Ben jij dit team (opnieuw inloggen)?')) {
+          setTeam({ id: ex.data.id, name: ex.data.name }); joinMsg = ''; lastKey = ''; await refresh(); return;
+        }
+        joinMsg = 'Deze naam is al bezet, kies een andere.';
+      } else joinMsg = 'Aanmelden mislukt: ' + ins.error.message;
+      lastKey = ''; render(); return;
+    }
+    setTeam({ id: id, name: name }); joinMsg = ''; lastKey = ''; await refresh();
+  }
+
+  async function saveAnswer(a1, a2) {
+    const st = document.getElementById('status');
+    if (!team || !curQ) return;
+    const row = { team_id: team.id, question_id: curQ.id, answer1: a1, answer2: a2 || null, updated_at: new Date().toISOString() };
+    if (st) { st.className = 'status'; st.textContent = 'Opslaan…'; }
+    const r = await sb.from('pq_answers').upsert(row, { onConflict: 'team_id,question_id' });
+    if (r.error) {
+      if (st) { st.className = 'status err'; st.textContent = (r.error.code === '42501' || /row-level/i.test(r.error.message)) ? '⏰ Te laat: deze vraag is gesloten.' : 'Opslaan mislukt: ' + r.error.message; }
+      return false;
+    }
+    myAns = row;
+    if (st) { st.className = 'status ok'; st.textContent = '✓ Opgeslagen – je kunt het nog aanpassen tot de vraag sluit.'; }
+    return true;
+  }
+
+  app.addEventListener('click', function (ev) {
+    const b = ev.target.closest('[data-action]');
+    if (!b) return;
+    const a = b.getAttribute('data-action');
+    if (a === 'join') join();
+    else if (a === 'leave') { if (confirm('Weet je zeker dat je van team wilt wisselen?')) { setTeam(null); lastKey = ''; render(); } }
+    else if (a === 'mc') {
+      const L = b.getAttribute('data-letter');
+      document.querySelectorAll('.opt').forEach(function (o) { o.classList.toggle('sel', o === b); });
+      saveAnswer(L, null);
+    } else if (a === 'send') {
+      const a1 = (document.getElementById('a1') || {}).value || '';
+      const a2 = (document.getElementById('a2') || {}).value || '';
+      clearTimeout(saveTimer);
+      saveAnswer(a1.trim(), a2.trim());
+    }
+  });
+  app.addEventListener('input', function (ev) {
+    if (ev.target.id === 'a1' || ev.target.id === 'a2') {
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(function () {
+        saveAnswer(((document.getElementById('a1') || {}).value || '').trim(), ((document.getElementById('a2') || {}).value || '').trim());
+      }, 1500);
+    }
+  });
+  app.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && ev.target.id === 'teamname') join();
+    else if (ev.key === 'Enter' && (ev.target.id === 'a1' || ev.target.id === 'a2')) {
+      clearTimeout(saveTimer);
+      saveAnswer(((document.getElementById('a1') || {}).value || '').trim(), ((document.getElementById('a2') || {}).value || '').trim());
+      ev.target.blur();
+    }
+  });
+
+  /* ---------- starten ---------- */
+  refresh();
+  setInterval(refresh, 2500);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) refresh(); });
+  try {
+    sb.channel('pq-play').on('postgres_changes', { event: '*', schema: 'public', table: 'pq_game' }, function () { refresh(); }).subscribe();
+  } catch (e) { /* polling is het vangnet */ }
+})();
+</script>
+</body>
+</html>

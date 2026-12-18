@@ -1,0 +1,700 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pubquizzer – hostscherm</title>
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="host quiz">
+<div class="topbar" id="topbar">
+  <div id="logo"></div>
+  <div class="tabs" id="tabs">
+    <button class="tab on" data-tab="quiz">📺 Quiz</button>
+    <button class="tab" data-tab="rounds">🎼 Rondes &amp; Excel</button>
+    <button class="tab" data-tab="teams">👥 Teams</button>
+  </div>
+  <div class="spacer"></div>
+  <button class="btn ghost small" data-act="logout">Uitloggen</button>
+</div>
+
+<div id="view"></div>
+
+<div id="controls" class="hidden">
+  <button class="btn ghost" data-act="prev" id="btnPrev">◀ Vorige</button>
+  <div class="stepinfo"><div id="stepLabel">–</div><div class="progress"><div id="stepBar" style="width:0"></div></div></div>
+  <button class="btn" data-act="next" id="btnNext">Volgende ▶</button>
+  <button class="btn teal small" data-act="drawer">🔎 Controle</button>
+  <button class="btn ghost small" data-act="fullscreen">⛶ Volledig scherm</button>
+</div>
+
+<aside class="drawer" id="drawer" aria-label="Controle"></aside>
+<div id="confetti" class="confetti hidden"></div>
+<div id="toast" class="toast hidden"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+<script src="config.js"></script>
+<script src="common.js"></script>
+<script>
+(function () {
+  'use strict';
+  const esc = PQ.esc;
+  const view = document.getElementById('view');
+  document.getElementById('logo').innerHTML = PQ.logoHTML('mid');
+  const sb = PQ.client();
+  if (!sb) {
+    document.getElementById('topbar').classList.add('hidden');
+    view.innerHTML = PQ.setupMissingHTML();
+    return;
+  }
+
+  /* ---------- status ---------- */
+  let pin = localStorage.getItem('pq_pin') || '';
+  let tab = 'quiz';
+  let rounds = [], steps = [], keys = {};
+  let game = null, teams = [], grades = [], answersCur = [];
+  let stageKey = '', lastLive = {}, lastTeamsSig = '';
+  let imports = [];
+  let navBusy = false, drawerOpen = false;
+  let ytPlayer = null, mediaTimer = null, ytPromise = null;
+  const joinUrl = new URL('play.html', location.href.split('#')[0].split('?')[0]).href;
+
+  function toast(msg, kind) {
+    const t = document.getElementById('toast');
+    t.textContent = msg; t.className = 'toast ' + (kind || '');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(function () { t.classList.add('hidden'); }, kind === 'err' ? 7000 : 3200);
+  }
+  async function rpc(name, args) {
+    const r = await sb.rpc(name, args);
+    if (r.error) throw new Error(r.error.message || String(r.error));
+    return r.data;
+  }
+  function setIfChanged(id, html) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (lastLive[id] === html) return;
+    lastLive[id] = html;
+    el.innerHTML = html;
+  }
+
+  /* ---------- inloggen ---------- */
+  function loginView() {
+    document.getElementById('controls').classList.add('hidden');
+    document.getElementById('tabs').classList.add('hidden');
+    view.innerHTML = '<div class="center" style="padding-top:8vh">' + PQ.logoHTML('big') + '</div>' +
+      '<div class="card" style="margin-top:1.5rem"><h2>Host-pincode</h2>' +
+      '<p>Dit is de pincode die je in <b>supabase_setup.sql</b> hebt ingesteld (standaard 1234).</p>' +
+      '<input type="password" id="pinInput" inputmode="numeric" autocomplete="off" placeholder="Pincode">' +
+      '<div class="status err" id="pinMsg"></div>' +
+      '<button class="btn teal block" data-act="login" style="margin-top:.6rem">Inloggen</button></div>';
+    setTimeout(function () { const i = document.getElementById('pinInput'); if (i) i.focus(); }, 50);
+  }
+  async function doLogin() {
+    const v = (document.getElementById('pinInput').value || '').trim();
+    const msg = document.getElementById('pinMsg');
+    msg.textContent = '';
+    try {
+      await rpc('pq_assert_pin', { p_pin: v });
+      pin = v; localStorage.setItem('pq_pin', pin);
+      await start();
+    } catch (e) {
+      msg.textContent = /pincode/i.test(e.message) ? 'Onjuiste pincode.' : 'Kon niet inloggen: ' + e.message + ' (is supabase_setup.sql uitgevoerd?)';
+    }
+  }
+
+  /* ---------- data laden ---------- */
+  async function loadContent() {
+    const r = await sb.from('pq_rounds').select('*').order('pos').order('created_at');
+    const q = await sb.from('pq_questions').select('*').order('pos');
+    if (r.error) throw r.error;
+    if (q.error) throw q.error;
+    rounds = (r.data || []).map(function (x) {
+      return Object.assign({}, x, { questions: (q.data || []).filter(function (y) { return y.round_id === x.id; }).sort(function (a, b) { return a.pos - b.pos; }) });
+    });
+    steps = PQ.buildSteps(rounds);
+  }
+  async function loadKeys() {
+    try { keys = (await rpc('pq_get_keys', { p_pin: pin })) || {}; }
+    catch (e) { toast('Antwoordsleutels laden mislukt: ' + e.message, 'err'); }
+  }
+  function curIdx() {
+    if (!game) return 0;
+    return Math.max(0, Math.min(steps.length - 1, Number(game.step_index) || 0));
+  }
+  function curStep() { return steps[curIdx()] || steps[0]; }
+
+  async function poll() {
+    try {
+      const g = await sb.from('pq_game').select('*').eq('id', 1).maybeSingle();
+      if (g.error) throw g.error;
+      game = g.data;
+      const t = await sb.from('pq_teams').select('id,name,created_at').order('created_at');
+      const gr = await sb.from('pq_grades').select('*');
+      if (!t.error) teams = t.data || [];
+      if (!gr.error) grades = gr.data || [];
+      const s = curStep();
+      if (game && game.question_id && (game.phase === 'question' || game.phase === 'reveal')) {
+        const a = await sb.from('pq_answers').select('*').eq('question_id', game.question_id);
+        if (!a.error) answersCur = a.data || [];
+      } else answersCur = [];
+    } catch (e) { console.warn(e); return; }
+    refreshView();
+  }
+  function refreshView() {
+    if (tab === 'quiz') { updateStage(); updateControls(); if (drawerOpen) renderDrawer(); }
+    else if (tab === 'teams') {
+      const sig = teams.map(function (t) { return t.id + t.name; }).join('|');
+      if (sig !== lastTeamsSig) renderTeams();
+    }
+  }
+
+  /* ---------- navigatie door de quiz ---------- */
+  async function gradeQuestion(q) {
+    const fresh = await sb.from('pq_teams').select('id');
+    const ans = await sb.from('pq_answers').select('*').eq('question_id', q.id);
+    const old = await sb.from('pq_grades').select('*').eq('question_id', q.id);
+    if (fresh.error || ans.error) throw new Error('Kon antwoorden niet ophalen.');
+    const manual = {};
+    (old.data || []).forEach(function (g) { if (g.manual) manual[g.team_id] = true; });
+    const rows = (fresh.data || []).filter(function (t) { return !manual[t.id]; }).map(function (t) {
+      const a = (ans.data || []).find(function (x) { return x.team_id === t.id; }) || null;
+      const r = PQ.grade(q, keys[q.id], a);
+      return { team_id: t.id, question_id: q.id, correct1: r.c1, correct2: q.qtype === 'two' ? r.c2 : null, score: r.score, manual: false };
+    });
+    if (rows.length) await rpc('pq_set_grades', { p_pin: pin, p_grades: rows });
+  }
+
+  function buildReveal(q) {
+    const k = keys[q.id];
+    const lines = [];
+    let letter = null;
+    if (!k) lines.push({ label: 'Juiste antwoord', text: '(onbekend – laad de pagina opnieuw)' });
+    else if (q.qtype === 'mc') {
+      letter = String((k.a1 || [])[0] || '').toUpperCase();
+      const i = letter.charCodeAt(0) - 65;
+      lines.push({ label: 'Juiste antwoord', text: letter + ' – ' + ((q.options || [])[i] || '') });
+    } else if (q.qtype === 'two') {
+      lines.push({ label: q.label1 || 'Antwoord 1', text: (k.a1 || [])[0] || '' });
+      lines.push({ label: q.label2 || 'Antwoord 2', text: (k.a2 || [])[0] || '' });
+    } else lines.push({ label: 'Juiste antwoord', text: (k.a1 || [])[0] || '' });
+    return { lines: lines, letter: letter, note: q.note || null };
+  }
+
+  async function goTo(i) {
+    if (navBusy || !steps.length) return;
+    navBusy = true;
+    try {
+      i = Math.max(0, Math.min(steps.length - 1, i));
+      const s = steps[i];
+      const st = { phase: s.phase, step_index: i, round_id: s.round ? s.round.id : null, question_id: s.q ? s.q.id : null, reveal: null };
+      if (s.phase === 'reveal') {
+        await rpc('pq_set_game', { p_pin: pin, p_state: st }); // sluit de vraag eerst
+        if (!keys[s.q.id]) await loadKeys();
+        await gradeQuestion(s.q);
+        st.reveal = buildReveal(s.q);
+      }
+      await rpc('pq_set_game', { p_pin: pin, p_state: st });
+      await poll();
+    } catch (e) { toast('Mislukt: ' + e.message, 'err'); }
+    navBusy = false;
+  }
+
+  /* ---------- tabs ---------- */
+  function setTab(t) {
+    tab = t;
+    stageKey = ''; lastLive = {}; lastTeamsSig = '';
+    document.body.classList.toggle('quiz', t === 'quiz');
+    document.querySelectorAll('#tabs .tab').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-tab') === t); });
+    document.getElementById('controls').classList.toggle('hidden', t !== 'quiz');
+    if (t !== 'quiz') { unmountMedia(); closeDrawer(); }
+    if (t === 'quiz') { view.innerHTML = '<div id="stage"></div>'; updateStage(); updateControls(); }
+    else if (t === 'rounds') renderRounds();
+    else renderTeams();
+  }
+
+  /* ---------- QUIZ-scherm ---------- */
+  function updateControls() {
+    const i = curIdx();
+    const s = steps[i];
+    document.getElementById('stepLabel').textContent = s ? s.label + '  (' + (i + 1) + '/' + steps.length + ')' : '–';
+    document.getElementById('stepBar').style.width = steps.length > 1 ? Math.round(i / (steps.length - 1) * 100) + '%' : '0';
+    document.getElementById('btnPrev').disabled = i <= 0 || navBusy;
+    const n = steps[i + 1];
+    const btn = document.getElementById('btnNext');
+    btn.disabled = !n || navBusy;
+    btn.textContent = n ? PQ.nextLabel(n) + ' ▶' : 'Einde';
+  }
+
+  function pts(q) { const p = PQ.maxPoints(q); return PQ.fmt(p) + ' punt' + (p === 1 ? '' : 'en'); }
+
+  function stageHTML(s) {
+    if (!s) return '';
+    switch (s.phase) {
+      case 'lobby':
+        return '<div class="stage"><div>' + PQ.logoHTML('big') + '</div>' +
+          '<p class="sub">Doe mee op je telefoon! Scan de QR-code of ga naar</p>' +
+          '<div class="url">' + esc(joinUrl) + '</div>' +
+          '<div style="margin:1.2rem 0"><div class="qr" id="qr"></div></div>' +
+          '<div class="counter">👥 <span id="liveCount">0</span> teams aangemeld</div>' +
+          '<div class="chips" id="liveTeams"></div></div>';
+      case 'round': {
+        const r = s.round;
+        const tot = r.questions.reduce(function (a, q) { return a + PQ.maxPoints(q); }, 0);
+        return '<div class="stage"><div class="head"><span class="pill">Ronde ' + (s.ri + 1) + ' van ' + rounds.length + '</span></div>' +
+          '<div class="big-title">' + esc(r.name) + '</div>' +
+          (r.description ? '<div class="sub" style="max-width:1000px">' + esc(r.description) + '</div>' : '') +
+          '<div class="head" style="margin-top:1.5rem"><span class="pill">' + r.questions.length + ' vragen</span><span class="pill pts">' + PQ.fmt(tot) + ' punten te verdienen</span></div></div>';
+      }
+      case 'question': case 'reveal':
+        return questionStage(s, s.phase === 'reveal');
+      case 'scores':
+        return '<div class="stage"><div class="head"><span class="pill">Tussenstand</span></div><div class="big-title">Na ' + esc(s.round.name) + '</div>' +
+          '<ol class="board" id="liveBoard"></ol></div>';
+      case 'final':
+        return '<div class="stage"><div class="big-title">🏆 Eindstand 🏆</div><div id="liveBoard" style="width:100%"></div></div>';
+    }
+    return '';
+  }
+
+  function questionStage(s, reveal) {
+    const q = s.q;
+    let h = '<div class="stage"><div class="head"><span class="pill">' + esc(s.round.name) + '</span><span class="pill">Vraag ' + (s.qi + 1) + '/' + s.round.questions.length + '</span><span class="pill pts">' + pts(q) + '</span>' +
+      (reveal ? '<span class="pill ok">Antwoord</span>' : '') + '</div>';
+    h += '<div class="big-q"' + (reveal ? ' style="font-size:clamp(1.3rem,2.8vw,2.4rem)"' : '') + '>' + esc(q.question) + '</div>';
+    if (q.image_url) h += '<img class="qimg" alt="" src="' + esc(q.image_url) + '">';
+    if (q.media_url) h += '<div id="mediaHost"></div>';
+    const rv = reveal ? buildReveal(q) : null;
+    if (q.qtype === 'mc') {
+      h += '<div class="opt-grid">' + (q.options || []).map(function (o, i) {
+        const L = String.fromCharCode(65 + i);
+        const cls = rv ? (rv.letter === L ? ' right' : ' wrong') : '';
+        return '<div class="opt ' + L + cls + '"><b>' + L + '</b><span>' + esc(o) + '</span></div>';
+      }).join('') + '</div>';
+    } else if (!reveal && q.qtype === 'two') {
+      h += '<div class="sub">Twee antwoorden nodig:</div><div class="chips"><span class="chip">' + esc(q.label1 || 'Antwoord 1') + '</span><span class="chip">' + esc(q.label2 || 'Antwoord 2') + '</span></div>';
+    }
+    if (reveal && q.qtype !== 'mc') {
+      h += rv.lines.map(function (l) {
+        return (rv.lines.length > 1 ? '<div class="sub" style="margin-top:.6rem">' + esc(l.label) + '</div>' : '') + '<div class="big-a">' + esc(l.text) + '</div>';
+      }).join('');
+    }
+    if (reveal && rv.note) h += '<div class="sub" style="margin-top:1rem">ℹ️ ' + esc(rv.note) + '</div>';
+    h += reveal ? '<div class="counter" id="liveCorrect"></div>' : '<div class="counter">✍️ <span id="liveCount">0</span> / ' + '<span id="liveTotal">0</span> teams hebben geantwoord</div>';
+    return h + '</div>';
+  }
+
+  function updateStage() {
+    const stage = document.getElementById('stage');
+    if (!stage) return;
+    if (!game || !steps.length) {
+      const k = 'empty';
+      if (stageKey !== k) { stageKey = k; unmountMedia(); stage.innerHTML = '<div class="stage"><div>' + PQ.logoHTML('big') + '</div><p class="sub">Nog geen rondes. Ga naar <b>Rondes &amp; Excel</b> om een ronde te uploaden.</p></div>'; }
+      return;
+    }
+    const s = curStep();
+    const key = [s.phase, curIdx(), s.q ? s.q.id : '', rounds.length, game.updated_at].join(':');
+    if (stageKey !== key) {
+      stageKey = key; lastLive = {};
+      unmountMedia();
+      stage.innerHTML = stageHTML(s);
+      if (s.phase === 'lobby') drawQR();
+      if ((s.phase === 'question' || s.phase === 'reveal') && s.q.media_url) mountMedia(s.q, s.phase === 'reveal');
+      const cf = document.getElementById('confetti');
+      if (s.phase === 'final') { PQ.confetti(cf, 60); cf.classList.remove('hidden'); } else cf.classList.add('hidden');
+    }
+    updateLive(s);
+  }
+
+  function drawQR() {
+    const el = document.getElementById('qr');
+    if (!el || typeof qrcode !== 'function') { if (el) el.parentNode.style.display = 'none'; return; }
+    try {
+      const qr = qrcode(0, 'M'); qr.addData(joinUrl); qr.make();
+      const n = qr.getModuleCount();
+      let rects = '';
+      for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) rects += '<rect x="' + c + '" y="' + r + '" width="1" height="1"/>';
+      el.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + n + ' ' + n + '" shape-rendering="crispEdges" fill="#14123a">' + rects + '</svg>';
+    } catch (e) { el.parentNode.style.display = 'none'; }
+  }
+
+  function boardRows(ids, withGain) {
+    const rk = PQ.ranking(teams, grades);
+    const rr = ids ? PQ.ranking(teams, grades, ids) : null;
+    const gain = {};
+    if (rr) rr.forEach(function (e) { gain[e.team.id] = e.total; });
+    return rk.map(function (e) {
+      return '<li><span class="rk">' + e.rank + '</span><span>' + esc(e.team.name) + '</span><span class="sc">' +
+        (withGain ? '<small>+' + PQ.fmt(gain[e.team.id] || 0) + '</small>' : '') + PQ.fmt(e.total) + '</span></li>';
+    }).join('') || '<li><span></span><span>Nog geen teams</span><span></span></li>';
+  }
+
+  function updateLive(s) {
+    if (s.phase === 'lobby') {
+      setIfChanged('liveCount', String(teams.length));
+      setIfChanged('liveTeams', teams.map(function (t) { return '<span class="chip">' + esc(t.name) + '</span>'; }).join(''));
+    } else if (s.phase === 'question') {
+      const n = answersCur.filter(function (a) { return String(a.answer1 || '').trim() || String(a.answer2 || '').trim(); }).length;
+      setIfChanged('liveCount', String(n));
+      setIfChanged('liveTotal', String(teams.length));
+    } else if (s.phase === 'reveal') {
+      const gq = grades.filter(function (g) { return g.question_id === s.q.id; });
+      if (game.reveal) {
+        const ok = gq.filter(function (g) { return Number(g.score) > 0; }).length;
+        setIfChanged('liveCorrect', '✅ ' + ok + ' van ' + teams.length + ' teams scoorden punten');
+      } else setIfChanged('liveCorrect', '⏳ Nakijken…');
+    } else if (s.phase === 'scores') {
+      const ids = new Set(s.round.questions.map(function (q) { return q.id; }));
+      setIfChanged('liveBoard', boardRows(ids, true));
+    } else if (s.phase === 'final') {
+      const rk = PQ.ranking(teams, grades);
+      const top = rk.slice(0, 3);
+      const order = [top[1], top[0], top[2]];
+      const cls = ['p2', 'p1', 'p3'];
+      let h = '<div class="podium">' + order.map(function (e, i) {
+        return e ? '<div class="p ' + cls[i] + '"><div style="font-size:2rem">' + ['🥈', '🥇', '🥉'][i] + '</div><div class="nm">' + esc(e.team.name) + '</div><div class="pt">' + PQ.fmt(e.total) + ' punten</div></div>' : '';
+      }).join('') + '</div>';
+      const rest = rk.slice(3);
+      if (rest.length) h += '<ol class="board" start="4" style="margin:0 auto;width:min(900px,100%)">' + rest.map(function (e) {
+        return '<li><span class="rk">' + e.rank + '</span><span>' + esc(e.team.name) + '</span><span class="sc">' + PQ.fmt(e.total) + '</span></li>';
+      }).join('') + '</ol>';
+      setIfChanged('liveBoard', h);
+    }
+  }
+
+  /* ---------- muziek ---------- */
+  function loadYT() {
+    if (window.YT && window.YT.Player) return Promise.resolve();
+    if (!ytPromise) {
+      ytPromise = new Promise(function (res) {
+        const prev = window.onYouTubeIframeAPIReady;
+        window.onYouTubeIframeAPIReady = function () { if (prev) prev(); res(); };
+        const s = document.createElement('script');
+        s.src = 'https://www.youtube.com/iframe_api';
+        document.head.appendChild(s);
+      });
+    }
+    return ytPromise;
+  }
+  function unmountMedia() {
+    clearTimeout(mediaTimer);
+    if (ytPlayer) { try { ytPlayer.destroy(); } catch (e) { /* */ } ytPlayer = null; }
+  }
+  function mountMedia(q, reveal) {
+    const host = document.getElementById('mediaHost');
+    if (!host) return;
+    const m = PQ.parseMedia(q.media_url);
+    if (!m) { host.innerHTML = '<div class="warn">⚠️ Media-link niet herkend: ' + esc(q.media_url) + '</div>'; return; }
+    if (m.kind === 'spotify') {
+      host.innerHTML = '<div class="media"><iframe class="spotify" src="' + esc(m.embed) + '" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy"></iframe>' +
+        (reveal ? '' : '<div class="warn">Let op: Spotify toont titel en artiest in de speler. Log in bij Spotify in deze browser voor hele nummers (anders 30 sec).</div>') + '</div>';
+      return;
+    }
+    if (m.kind === 'audio') {
+      host.innerHTML = '<div class="media"><audio controls src="' + esc(m.url) + '"></audio></div>';
+      return;
+    }
+    host.innerHTML = '<div class="media"><div class="yt-wrap' + (reveal ? ' wide' : '') + '"><div id="ytHolder"></div>' +
+      (reveal ? '' : '<div class="yt-cover"><div class="eq paused" id="eq"><i></i><i></i><i></i><i></i><i></i></div><div>🎵 Luister goed…</div></div>') + '</div>' +
+      '<div class="mediabar"><button type="button" class="btn teal" id="mPlay">▶ Afspelen' + (q.play_sec ? ' (' + q.play_sec + ' sec)' : '') + '</button>' +
+      '<button type="button" class="btn ghost" id="mPause">⏸ Pauze</button>' +
+      (q.play_sec ? '<button type="button" class="btn ghost" id="mMore">⏯ Doorspelen</button>' : '') + '</div>' +
+      '<div class="warn" id="mInfo"></div></div>';
+    const info = document.getElementById('mInfo');
+    const start = q.start_sec || 0;
+    loadYT().then(function () {
+      if (!document.getElementById('ytHolder')) return;
+      ytPlayer = new YT.Player('ytHolder', {
+        width: 640, height: 360, videoId: m.id,
+        playerVars: { start: start, playsinline: 1, rel: 0, controls: reveal ? 1 : 0, modestbranding: 1, disablekb: 1, origin: location.origin },
+        events: {
+          onError: function (e) { if (info) info.textContent = '⚠️ Deze video kan niet worden afgespeeld/ingesloten (code ' + e.data + '). Kies een andere link.'; },
+          onStateChange: function (e) { const eq = document.getElementById('eq'); if (eq) eq.classList.toggle('paused', e.data !== 1); }
+        }
+      });
+    });
+    const need = function () { if (!ytPlayer || !ytPlayer.playVideo) { if (info) info.textContent = 'Speler wordt nog geladen… probeer zo opnieuw.'; return false; } return true; };
+    document.getElementById('mPlay').onclick = function () {
+      if (!need()) return;
+      clearTimeout(mediaTimer);
+      ytPlayer.seekTo(start, true); ytPlayer.playVideo();
+      if (q.play_sec) mediaTimer = setTimeout(function () { try { ytPlayer.pauseVideo(); } catch (e) { /* */ } }, q.play_sec * 1000);
+    };
+    document.getElementById('mPause').onclick = function () { if (!need()) return; clearTimeout(mediaTimer); ytPlayer.pauseVideo(); };
+    const more = document.getElementById('mMore');
+    if (more) more.onclick = function () { if (!need()) return; clearTimeout(mediaTimer); ytPlayer.playVideo(); };
+  }
+
+  /* ---------- controle-paneel ---------- */
+  function openDrawer() { drawerOpen = true; renderDrawer(); document.getElementById('drawer').classList.add('open'); }
+  function closeDrawer() { drawerOpen = false; document.getElementById('drawer').classList.remove('open'); }
+  function renderDrawer() {
+    const s = curStep();
+    let h = '<div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0">Controle</h3><button class="btn small ghost" style="color:#14123a;border-color:#14123a" data-act="drawer">Sluiten ✕</button></div>';
+    h += '<label class="lbl" style="color:#2d1b8f" for="jump">Spring naar</label><div style="display:flex;gap:.5rem"><select id="jump">' +
+      steps.map(function (x, i) { return '<option value="' + i + '"' + (i === curIdx() ? ' selected' : '') + '>' + esc(x.label) + '</option>'; }).join('') +
+      '</select><button class="btn small teal" data-act="jump">Ga</button></div>';
+    h += '<h3 style="margin-top:1.2rem">Nakijken</h3>';
+    if (!s || s.phase !== 'reveal') {
+      h += '<p style="color:#6b6a8f">Hier kun je na het tonen van een antwoord per team nakijken en een beoordeling aanpassen (bijv. een spelling die de computer niet herkende).</p>';
+    } else {
+      const q = s.q;
+      h += '<table class="t"><thead><tr><th>Team</th><th>Antwoord</th><th>Goed?</th><th>Pt</th></tr></thead><tbody>';
+      h += teams.map(function (t) {
+        const a = answersCur.find(function (x) { return x.team_id === t.id; });
+        const g = grades.find(function (x) { return x.team_id === t.id && x.question_id === q.id; });
+        const ans1 = a ? String(a.answer1 || '') : '', ans2 = a ? String(a.answer2 || '') : '';
+        let shown1 = ans1;
+        if (q.qtype === 'mc' && ans1) shown1 = ans1 + ' – ' + ((q.options || [])[ans1.toUpperCase().charCodeAt(0) - 65] || '');
+        const tg = function (part, val) {
+          const cls = val ? 'y' : 'n';
+          return '<button class="tg ' + cls + '" data-act="toggle" data-team="' + t.id + '" data-part="' + part + '">' + (val ? '✓' : '✗') + (q.qtype === 'two' ? part : '') + '</button> ';
+        };
+        return '<tr><td><b>' + esc(t.name) + '</b>' + (g && g.manual ? ' <small title="handmatig aangepast">✎</small>' : '') + '</td><td>' +
+          (shown1 ? esc(shown1) : '<i style="color:#999">–</i>') + (q.qtype === 'two' ? '<br>' + (ans2 ? esc(ans2) : '<i style="color:#999">–</i>') : '') +
+          '</td><td>' + tg(1, g && g.correct1) + (q.qtype === 'two' ? tg(2, g && g.correct2) : '') + '</td><td>' + PQ.fmt(g ? g.score : 0) + '</td></tr>';
+      }).join('') || '<tr><td colspan="4">Geen teams.</td></tr>';
+      h += '</tbody></table>';
+    }
+    document.getElementById('drawer').innerHTML = h;
+  }
+  async function toggleGrade(teamId, part) {
+    const s = curStep();
+    if (!s || s.phase !== 'reveal') return;
+    const q = s.q;
+    const g = grades.find(function (x) { return x.team_id === teamId && x.question_id === q.id; }) || {};
+    let c1 = !!g.correct1, c2 = !!g.correct2;
+    if (part === 1) c1 = !c1; else c2 = !c2;
+    const score = PQ.scoreFor(q, c1, c2);
+    try {
+      await rpc('pq_set_grades', { p_pin: pin, p_grades: [{ team_id: teamId, question_id: q.id, correct1: c1, correct2: q.qtype === 'two' ? c2 : null, score: score, manual: true }] });
+      await poll();
+    } catch (e) { toast('Opslaan mislukt: ' + e.message, 'err'); }
+  }
+
+  /* ---------- RONDES & EXCEL ---------- */
+  function typeSummary(r) {
+    const c = { open: 0, mc: 0, two: 0 };
+    r.questions.forEach(function (q) { c[q.qtype]++; });
+    const out = [];
+    if (c.open) out.push(c.open + '× open');
+    if (c.mc) out.push(c.mc + '× meerkeuze');
+    if (c.two) out.push(c.two + '× dubbel');
+    if (r.questions.some(function (q) { return q.media_url; })) out.push('🎵 media');
+    return out.join(', ');
+  }
+
+  function renderRounds() {
+    let h = '<div class="card wide"><h2>Rondes</h2>';
+    if (!rounds.length) h += '<p style="color:#6b6a8f">Nog geen rondes. Upload hieronder een Excel-bestand.</p>';
+    h += '<div class="list">' + rounds.map(function (r, i) {
+      const tot = r.questions.reduce(function (a, q) { return a + PQ.maxPoints(q); }, 0);
+      return '<div class="row"><div class="grow"><b>' + (i + 1) + '. ' + esc(r.name) + '</b><div class="meta">' + r.questions.length + ' vragen · ' + PQ.fmt(tot) + ' punten · ' + esc(typeSummary(r)) + '</div></div>' +
+        '<button class="tg" data-act="up" data-id="' + r.id + '" ' + (i === 0 ? 'disabled' : '') + '>↑</button>' +
+        '<button class="tg" data-act="down" data-id="' + r.id + '" ' + (i === rounds.length - 1 ? 'disabled' : '') + '>↓</button>' +
+        '<button class="btn small" style="background:#c0225a" data-act="delround" data-id="' + r.id + '">🗑 Verwijderen</button></div>';
+    }).join('') + '</div>' +
+      '<p style="color:#6b6a8f;margin-top:.8rem;font-size:.92rem">🙈 Antwoorden worden hier bewust niet getoond, zodat je zelf kunt meespelen. Een ronde aanpassen? Upload gewoon een nieuwe Excel met <b>dezelfde rondenaam</b>: de oude versie wordt vervangen.</p></div>';
+
+    h += '<div class="card wide"><h2>Excel uploaden</h2>' +
+      '<div class="drop" id="drop" data-act="pick">📄 <b>Klik hier</b> of sleep één of meer Excel-bestanden (.xlsx) hierheen<br><small>Elk bestand = één ronde</small></div>' +
+      '<input type="file" id="file" accept=".xlsx" multiple class="hidden">' +
+      '<div id="imports" style="margin-top:1rem"></div>' +
+      '<p style="margin-top:1rem;font-size:.92rem;color:#6b6a8f">Voorbeelden en sjabloon: ' +
+      '<a href="sjabloon_ronde.xlsx">sjabloon_ronde.xlsx</a> · <a href="dummy_ronde1_algemeen.xlsx">dummy_ronde1_algemeen.xlsx</a> · <a href="dummy_ronde2_muziek.xlsx">dummy_ronde2_muziek.xlsx</a></p></div>';
+    view.innerHTML = h;
+    renderImports();
+    const drop = document.getElementById('drop'), file = document.getElementById('file');
+    file.onchange = function () { handleFiles(file.files); file.value = ''; };
+    drop.ondragover = function (e) { e.preventDefault(); drop.classList.add('over'); };
+    drop.ondragleave = function () { drop.classList.remove('over'); };
+    drop.ondrop = function (e) { e.preventDefault(); drop.classList.remove('over'); handleFiles(e.dataTransfer.files); };
+  }
+
+  async function handleFiles(files) {
+    if (typeof XLSX === 'undefined') { toast('Excel-bibliotheek niet geladen (internet?). Ververs de pagina.', 'err'); return; }
+    for (const f of Array.from(files)) {
+      try {
+        const buf = await f.arrayBuffer();
+        const wb = XLSX.read(buf, { type: 'array' });
+        const find = function (n) { return wb.SheetNames.find(function (s) { return PQ._headerKey(s) === n; }); };
+        const sv = find('vragen'), sr = find('ronde');
+        let res;
+        if (!sv) res = { name: f.name, errors: ['Blad "Vragen" niet gevonden. Gebruik het sjabloon.'], warnings: [], stats: { count: 0, points: 0, types: {} }, payload: null };
+        else {
+          const rows = XLSX.utils.sheet_to_json(wb.Sheets[sv], { defval: '' });
+          const ronde = sr ? XLSX.utils.sheet_to_json(wb.Sheets[sr], { header: 1, defval: '' }) : [];
+          res = PQ.parseRound(rows, ronde);
+        }
+        const exists = res.name && rounds.some(function (r) { return r.name.toLowerCase() === res.name.toLowerCase(); });
+        imports.push({ file: f.name, res: res, exists: !!exists });
+      } catch (e) {
+        imports.push({ file: f.name, res: { name: f.name, errors: ['Kon bestand niet lezen: ' + e.message], warnings: [], stats: { count: 0, points: 0, types: {} } }, exists: false });
+      }
+    }
+    renderImports();
+  }
+
+  function renderImports() {
+    const el = document.getElementById('imports');
+    if (!el) return;
+    if (!imports.length) { el.innerHTML = ''; return; }
+    const okCount = imports.filter(function (x) { return !x.res.errors.length; }).length;
+    el.innerHTML = imports.map(function (x, i) {
+      const r = x.res, bad = r.errors.length > 0;
+      const t = r.stats.types || {};
+      return '<div class="card imp ' + (bad ? 'bad' : '') + '" style="max-width:none"><b>' + esc(r.name || x.file) + '</b> <span class="meta" style="color:#6b6a8f">(' + esc(x.file) + ')</span>' +
+        (bad ? '' : '<div class="meta" style="color:#6b6a8f">' + r.stats.count + ' vragen · ' + PQ.fmt(r.stats.points) + ' punten · ' +
+          [t.open ? t.open + '× open' : '', t.mc ? t.mc + '× meerkeuze' : '', t.two ? t.two + '× dubbel' : ''].filter(Boolean).join(', ') + '</div>') +
+        (x.exists && !bad ? '<div class="meta" style="color:#a05a00">⚠️ Er bestaat al een ronde met deze naam: die wordt vervangen (eventuele antwoorden/scores op die ronde worden gewist).</div>' : '') +
+        ((r.errors.length || r.warnings.length) ? '<ul>' + r.errors.map(function (m) { return '<li class="e">❌ ' + esc(m) + '</li>'; }).join('') + r.warnings.map(function (m) { return '<li class="w">⚠️ ' + esc(m) + '</li>'; }).join('') + '</ul>' : '') +
+        '<div style="margin-top:.6rem">' + (bad ? '' : '<button class="btn small teal" data-act="imp-one" data-i="' + i + '">' + (x.exists ? 'Vervangen' : 'Importeren') + '</button> ') +
+        '<button class="btn small ghost" style="color:#14123a;border-color:#14123a" data-act="imp-drop" data-i="' + i + '">Weghalen</button></div></div>';
+    }).join('') + (okCount > 1 ? '<button class="btn" data-act="imp-all">Alle geldige rondes importeren (' + okCount + ')</button>' : '');
+  }
+
+  async function importOne(i) {
+    const x = imports[i];
+    if (!x || x.res.errors.length) return;
+    try {
+      await rpc('pq_save_round', { p_pin: pin, p_round: x.res.payload });
+      toast('Ronde "' + x.res.name + '" opgeslagen ✓', 'ok');
+      imports[i] = null;
+    } catch (e) { toast('Importeren mislukt: ' + e.message, 'err'); return false; }
+    return true;
+  }
+  async function afterImport() {
+    imports = imports.filter(Boolean);
+    await loadContent(); await loadKeys();
+    imports.forEach(function (x) { x.exists = x.res.name && rounds.some(function (r) { return r.name.toLowerCase() === x.res.name.toLowerCase(); }); });
+    if (tab === 'rounds') renderRounds();
+    await poll();
+  }
+
+  /* ---------- TEAMS ---------- */
+  function renderTeams() {
+    lastTeamsSig = teams.map(function (t) { return t.id + t.name; }).join('|');
+    let h = '<div class="card wide"><h2>Teams (' + teams.length + ')</h2>' +
+      '<p style="color:#6b6a8f">Spelers melden zich aan via: <b>' + esc(joinUrl) + '</b></p><div class="list">' +
+      (teams.map(function (t) { return '<div class="row"><div class="grow"><b>' + esc(t.name) + '</b></div><button class="btn small" style="background:#c0225a" data-act="delteam" data-id="' + t.id + '">Verwijderen</button></div>'; }).join('') || '<p style="color:#6b6a8f">Nog geen teams.</p>') +
+      '</div></div>' +
+      '<div class="card wide"><h2>Opnieuw beginnen</h2>' +
+      '<p style="color:#6b6a8f">Handig na het oefenen met dummyvragen. Je rondes en vragen blijven altijd bewaard.</p>' +
+      '<button class="btn yellow" data-act="reset-keep">Scores &amp; antwoorden wissen (teams blijven)</button> ' +
+      '<button class="btn" style="background:#c0225a" data-act="reset-all">Alles wissen (ook teams)</button></div>';
+    view.innerHTML = h;
+  }
+
+  /* ---------- klikken ---------- */
+  document.addEventListener('click', async function (ev) {
+    const t = ev.target.closest('[data-act],[data-tab]');
+    if (!t) return;
+    if (t.hasAttribute('data-tab')) { setTab(t.getAttribute('data-tab')); return; }
+    const a = t.getAttribute('data-act');
+    try {
+      switch (a) {
+        case 'login': await doLogin(); break;
+        case 'logout': localStorage.removeItem('pq_pin'); pin = ''; location.reload(); break;
+        case 'next': await goTo(curIdx() + 1); break;
+        case 'prev': await goTo(curIdx() - 1); break;
+        case 'drawer': drawerOpen ? closeDrawer() : openDrawer(); break;
+        case 'jump': closeDrawer(); await goTo(Number(document.getElementById('jump').value)); break;
+        case 'fullscreen':
+          if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(function () { });
+          break;
+        case 'toggle': await toggleGrade(t.getAttribute('data-team'), Number(t.getAttribute('data-part'))); break;
+        case 'pick': document.getElementById('file').click(); break;
+        case 'imp-one': if (await importOne(Number(t.getAttribute('data-i')))) await afterImport(); break;
+        case 'imp-drop': imports.splice(Number(t.getAttribute('data-i')), 1); renderImports(); break;
+        case 'imp-all': {
+          for (let i = 0; i < imports.length; i++) { if (imports[i] && !imports[i].res.errors.length) { if (!(await importOne(i))) break; } }
+          await afterImport(); break;
+        }
+        case 'delround': {
+          const r = rounds.find(function (x) { return x.id === t.getAttribute('data-id'); });
+          if (r && confirm('Ronde "' + r.name + '" verwijderen? Eventuele antwoorden en scores van deze ronde worden ook gewist.')) {
+            await rpc('pq_delete_round', { p_pin: pin, p_round_id: r.id });
+            toast('Ronde verwijderd', 'ok');
+            await loadContent(); await loadKeys();
+            if (game && curIdx() >= steps.length) await goTo(0);
+            renderRounds(); await poll();
+          }
+          break;
+        }
+        case 'up': case 'down': {
+          const ids = rounds.map(function (r) { return r.id; });
+          const i = ids.indexOf(t.getAttribute('data-id'));
+          const j = a === 'up' ? i - 1 : i + 1;
+          if (i < 0 || j < 0 || j >= ids.length) break;
+          const tmp = ids[i]; ids[i] = ids[j]; ids[j] = tmp;
+          await rpc('pq_order_rounds', { p_pin: pin, p_ids: ids });
+          await loadContent(); renderRounds();
+          break;
+        }
+        case 'delteam': {
+          const tm = teams.find(function (x) { return x.id === t.getAttribute('data-id'); });
+          if (tm && confirm('Team "' + tm.name + '" verwijderen (incl. antwoorden en punten)?')) {
+            await rpc('pq_delete_team', { p_pin: pin, p_team_id: tm.id });
+            await poll(); renderTeams();
+          }
+          break;
+        }
+        case 'reset-keep': case 'reset-all': {
+          const all = a === 'reset-all';
+          if (confirm(all ? 'ALLES wissen: teams, antwoorden en scores?' : 'Alle antwoorden en scores wissen? (teams blijven)')) {
+            await rpc('pq_reset_game', { p_pin: pin, p_keep_teams: !all });
+            toast('Quiz teruggezet naar de lobby', 'ok');
+            await poll(); renderTeams();
+          }
+          break;
+        }
+      }
+    } catch (e) { toast('Mislukt: ' + e.message, 'err'); }
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && ev.target.id === 'pinInput') { doLogin(); return; }
+    if (tab !== 'quiz' || drawerOpen) return;
+    if (/INPUT|SELECT|TEXTAREA/.test(ev.target.tagName)) return;
+    if (ev.key === ' ' && ev.target.tagName === 'BUTTON') return;
+    if (ev.key === 'ArrowRight' || ev.key === 'PageDown' || ev.key === ' ') { ev.preventDefault(); goTo(curIdx() + 1); }
+    else if (ev.key === 'ArrowLeft' || ev.key === 'PageUp') { ev.preventDefault(); goTo(curIdx() - 1); }
+  });
+
+  /* ---------- starten ---------- */
+  let started = false;
+  async function start() {
+    document.getElementById('tabs').classList.remove('hidden');
+    view.innerHTML = '<div class="spinner"></div>';
+    try {
+      await loadContent();
+      await loadKeys();
+      await poll();
+    } catch (e) {
+      view.innerHTML = '<div class="card"><h2>Kon gegevens niet laden</h2><p>' + esc(e.message || e) + '</p><p>Heb je <b>supabase_setup.sql</b> uitgevoerd in Supabase?</p></div>';
+      return;
+    }
+    setTab('quiz');
+    if (!started) {
+      started = true;
+      setInterval(poll, 2500);
+      document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(); });
+      try {
+        const ch = sb.channel('pq-host');
+        ['pq_teams', 'pq_answers', 'pq_grades', 'pq_game'].forEach(function (tb) {
+          ch.on('postgres_changes', { event: '*', schema: 'public', table: tb }, function () { poll(); });
+        });
+        ch.subscribe();
+      } catch (e) { /* polling is het vangnet */ }
+      try { if (navigator.wakeLock) navigator.wakeLock.request('screen').catch(function () { }); } catch (e) { /* */ }
+    }
+  }
+
+  if (!pin) loginView();
+  else rpc('pq_assert_pin', { p_pin: pin }).then(start).catch(function () { pin = ''; localStorage.removeItem('pq_pin'); loginView(); });
+})();
+</script>
+</body>
+</html>

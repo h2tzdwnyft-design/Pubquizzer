@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="nl">
-<head><meta name="MSRAI_Label_c3feb43e-95d4-42a1-ae97-85d136991a95_AI_Disclosure" content="Made with AI">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pubquizzer – hostscherm</title>
@@ -161,8 +161,11 @@
     if (fresh.error || ans.error) throw new Error('Kon antwoorden niet ophalen.');
     const manual = {};
     (old.data || []).forEach(function (g) { if (g.manual) manual[g.team_id] = true; });
+    const teamIds = (fresh.data || []).map(function (t) { return t.id; });
+    const est = q.qtype === 'est' ? PQ.gradeEstimates(q, keys[q.id], ans.data || [], teamIds) : null;
     const rows = (fresh.data || []).filter(function (t) { return !manual[t.id]; }).map(function (t) {
       const a = (ans.data || []).find(function (x) { return x.team_id === t.id; }) || null;
+      if (est) return { team_id: t.id, question_id: q.id, correct1: est[t.id].score > 0, correct2: null, score: est[t.id].score, manual: false };
       const r = PQ.grade(q, keys[q.id], a);
       return { team_id: t.id, question_id: q.id, correct1: r.c1, correct2: q.qtype === 'two' ? r.c2 : null, score: r.score, manual: false };
     });
@@ -181,6 +184,10 @@
     } else if (q.qtype === 'two') {
       lines.push({ label: q.label1 || 'Antwoord 1', text: (k.a1 || [])[0] || '' });
       lines.push({ label: q.label2 || 'Antwoord 2', text: (k.a2 || [])[0] || '' });
+    } else if (q.qtype === 'month') {
+      lines.push({ label: 'Juiste antwoord', text: PQ.MONTHS[Number((k.a1 || [])[0]) - 1] || '' });
+    } else if (q.qtype === 'est') {
+      lines.push({ label: 'Juiste antwoord', text: PQ.fmt(PQ.parseNumber((k.a1 || [])[0])) });
     } else lines.push({ label: 'Juiste antwoord', text: (k.a1 || [])[0] || '' });
     return { lines: lines, letter: letter, note: q.note || null };
   }
@@ -263,7 +270,7 @@
 
   function questionStage(s, reveal) {
     const q = s.q;
-    let h = '<div class="stage"><div class="head"><span class="pill">' + esc(s.round.name) + '</span><span class="pill">Vraag ' + (s.qi + 1) + '/' + s.round.questions.length + '</span><span class="pill pts">' + pts(q) + '</span>' +
+    let h = '<div class="stage' + (q.media_url ? ' compact' : '') + '"><div class="head"><span class="pill">' + esc(s.round.name) + '</span><span class="pill">Vraag ' + (s.qi + 1) + '/' + s.round.questions.length + '</span><span class="pill pts">' + pts(q) + '</span>' +
       (reveal ? '<span class="pill ok">Antwoord</span>' : '') + '</div>';
     h += '<div class="big-q"' + (reveal ? ' style="font-size:clamp(1.3rem,2.8vw,2.4rem)"' : '') + '>' + esc(q.question) + '</div>';
     if (q.image_url) h += '<img class="qimg" alt="" src="' + esc(q.image_url) + '">';
@@ -275,6 +282,10 @@
         const cls = rv ? (rv.letter === L ? ' right' : ' wrong') : '';
         return '<div class="opt ' + L + cls + '"><b>' + L + '</b><span>' + esc(o) + '</span></div>';
       }).join('') + '</div>';
+    } else if (!reveal && q.qtype === 'est') {
+      h += '<div class="sub">🎯 Schat het getal – wie er het dichtst bij zit scoort het meest</div>';
+    } else if (!reveal && q.qtype === 'month') {
+      h += '<div class="sub">📅 Welke maand was dit?</div>';
     } else if (!reveal && q.qtype === 'two') {
       h += '<div class="sub">Twee antwoorden nodig:</div><div class="chips"><span class="chip">' + esc(q.label1 || 'Antwoord 1') + '</span><span class="chip">' + esc(q.label2 || 'Antwoord 2') + '</span></div>';
     }
@@ -283,6 +294,7 @@
         return (rv.lines.length > 1 ? '<div class="sub" style="margin-top:.6rem">' + esc(l.label) + '</div>' : '') + '<div class="big-a">' + esc(l.text) + '</div>';
       }).join('');
     }
+    if (reveal && q.qtype === 'est') h += '<div class="chips" id="liveGuesses"></div>';
     if (reveal && rv.note) h += '<div class="sub" style="margin-top:1rem">ℹ️ ' + esc(rv.note) + '</div>';
     h += reveal ? '<div class="counter" id="liveCorrect"></div>' : '<div class="counter">✍️ <span id="liveCount">0</span> / ' + '<span id="liveTotal">0</span> teams hebben geantwoord</div>';
     return h + '</div>';
@@ -347,6 +359,23 @@
         const ok = gq.filter(function (g) { return Number(g.score) > 0; }).length;
         setIfChanged('liveCorrect', '✅ ' + ok + ' van ' + teams.length + ' teams scoorden punten');
       } else setIfChanged('liveCorrect', '⏳ Nakijken…');
+      if (s.q.qtype === 'est' && game.reveal) {
+        const kk = keys[s.q.id];
+        const truth = PQ.parseNumber(kk && kk.a1 ? kk.a1[0] : null);
+        const rows = teams.map(function (t) {
+          const a = answersCur.find(function (x) { return x.team_id === t.id; });
+          const g = grades.find(function (x) { return x.team_id === t.id && x.question_id === s.q.id; });
+          const guess = a ? PQ.parseNumber(a.answer1) : null;
+          return { t: t, guess: guess, diff: guess === null || truth === null ? null : Math.abs(guess - truth), score: g ? Number(g.score) || 0 : 0 };
+        });
+        rows.sort(function (x, y) {
+          return (x.diff === null) - (y.diff === null) || (x.diff || 0) - (y.diff || 0) || x.t.name.localeCompare(y.t.name, 'nl');
+        });
+        setIfChanged('liveGuesses', rows.map(function (r) {
+          return '<span class="chip">' + esc(r.t.name) + ': ' + (r.guess === null ? '–' : PQ.fmt(r.guess)) +
+            (r.diff === null ? '' : (r.diff === 0 ? ' 🎯 precies!' : ' (± ' + PQ.fmt(r.diff) + ')')) + ' · +' + PQ.fmt(r.score) + '</span>';
+        }).join(''));
+      }
     } else if (s.phase === 'scores') {
       const ids = new Set(s.round.questions.map(function (q) { return q.id; }));
       setIfChanged('liveBoard', boardRows(ids, true));
@@ -562,20 +591,36 @@
       return '<p style="color:#6b6a8f">Hier kun je na het tonen van een antwoord per team nakijken en een beoordeling aanpassen (bijv. een spelling die de computer niet herkende).</p>';
     }
     const q = s.q;
-    let h = '<table class="t"><thead><tr><th>Team</th><th>Antwoord</th><th>Goed?</th><th>Pt</th></tr></thead><tbody>';
+    const kk = keys[q.id];
+    const truth = q.qtype === 'est' ? PQ.parseNumber(kk && kk.a1 ? kk.a1[0] : null) : null;
+    let h = '<table class="t"><thead><tr><th>Team</th><th>Antwoord</th><th>' + (q.qtype === 'est' ? 'Punten' : 'Goed?') + '</th><th>Pt</th></tr></thead><tbody>';
     h += teams.map(function (t) {
       const a = answersCur.find(function (x) { return x.team_id === t.id; });
       const g = grades.find(function (x) { return x.team_id === t.id && x.question_id === q.id; });
       const ans1 = a ? String(a.answer1 || '') : '', ans2 = a ? String(a.answer2 || '') : '';
       let shown1 = ans1;
       if (q.qtype === 'mc' && ans1) shown1 = ans1 + ' – ' + ((q.options || [])[ans1.toUpperCase().charCodeAt(0) - 65] || '');
-      const tg = function (part, val) {
-        const cls = val ? 'y' : 'n';
-        return '<button class="tg ' + cls + '" data-act="toggle" data-team="' + t.id + '" data-part="' + part + '">' + (val ? '✓' : '✗') + (q.qtype === 'two' ? part : '') + '</button> ';
-      };
+      if (q.qtype === 'month' && ans1) shown1 = PQ.MONTHS[Number(ans1) - 1] || ans1;
+      if (q.qtype === 'est' && ans1) {
+        const gn = PQ.parseNumber(ans1);
+        shown1 = ans1 + (gn !== null && truth !== null ? '  (± ' + PQ.fmt(Math.abs(gn - truth)) + ')' : '');
+      }
+      let ctrl;
+      if (q.qtype === 'est') {
+        const max = Number(q.points) || 0, cur = g ? Number(g.score) || 0 : 0;
+        let opts = '';
+        for (let v = 0; v <= max + 1e-9; v += 0.5) opts += '<option value="' + v + '"' + (Math.abs(v - cur) < 1e-9 ? ' selected' : '') + '>' + PQ.fmt(v) + '</option>';
+        ctrl = '<select class="tg" data-act="setscore" data-team="' + t.id + '">' + opts + '</select>';
+      } else {
+        const tg = function (part, val) {
+          const cls = val ? 'y' : 'n';
+          return '<button class="tg ' + cls + '" data-act="toggle" data-team="' + t.id + '" data-part="' + part + '">' + (val ? '✓' : '✗') + (q.qtype === 'two' ? part : '') + '</button> ';
+        };
+        ctrl = tg(1, g && g.correct1) + (q.qtype === 'two' ? tg(2, g && g.correct2) : '');
+      }
       return '<tr><td><b>' + esc(t.name) + '</b>' + (g && g.manual ? ' <small title="handmatig aangepast">✎</small>' : '') + '</td><td>' +
         (shown1 ? esc(shown1) : '<i style="color:#999">–</i>') + (q.qtype === 'two' ? '<br>' + (ans2 ? esc(ans2) : '<i style="color:#999">–</i>') : '') +
-        '</td><td>' + tg(1, g && g.correct1) + (q.qtype === 'two' ? tg(2, g && g.correct2) : '') + '</td><td>' + PQ.fmt(g ? g.score : 0) + '</td></tr>';
+        '</td><td>' + ctrl + '</td><td>' + PQ.fmt(g ? g.score : 0) + '</td></tr>';
     }).join('') || '<tr><td colspan="4">Geen teams.</td></tr>';
     return h + '</tbody></table>';
   }
@@ -585,6 +630,14 @@
     const html = gradeHTML();
     if (html !== drawerSig) { drawerSig = html; box.innerHTML = html; }
     fillJump(false);
+  }
+  async function setScore(teamId, score) {
+    const s = curStep();
+    if (!s || s.phase !== 'reveal' || !Number.isFinite(score)) return;
+    try {
+      await rpc('pq_set_grades', { p_pin: pin, p_grades: [{ team_id: teamId, question_id: s.q.id, correct1: score > 0, correct2: null, score: score, manual: true }] });
+      await poll();
+    } catch (e) { toast('Opslaan mislukt: ' + e.message, 'err'); }
   }
   async function toggleGrade(teamId, part) {
     const s = curStep();
@@ -602,12 +655,14 @@
 
   /* ---------- RONDES & EXCEL ---------- */
   function typeSummary(r) {
-    const c = { open: 0, mc: 0, two: 0 };
-    r.questions.forEach(function (q) { c[q.qtype]++; });
+    const c = { open: 0, mc: 0, two: 0, est: 0, month: 0 };
+    r.questions.forEach(function (q) { c[q.qtype] = (c[q.qtype] || 0) + 1; });
     const out = [];
     if (c.open) out.push(c.open + '× open');
     if (c.mc) out.push(c.mc + '× meerkeuze');
     if (c.two) out.push(c.two + '× dubbel');
+    if (c.est) out.push(c.est + '× schatting');
+    if (c.month) out.push(c.month + '× maand');
     if (r.questions.some(function (q) { return q.media_url; })) out.push('🎵 media');
     return out.join(', ');
   }
@@ -673,7 +728,7 @@
       const t = r.stats.types || {};
       return '<div class="card imp ' + (bad ? 'bad' : '') + '" style="max-width:none"><b>' + esc(r.name || x.file) + '</b> <span class="meta" style="color:#6b6a8f">(' + esc(x.file) + ')</span>' +
         (bad ? '' : '<div class="meta" style="color:#6b6a8f">' + r.stats.count + ' vragen · ' + PQ.fmt(r.stats.points) + ' punten · ' +
-          [t.open ? t.open + '× open' : '', t.mc ? t.mc + '× meerkeuze' : '', t.two ? t.two + '× dubbel' : ''].filter(Boolean).join(', ') + '</div>') +
+          [t.open ? t.open + '× open' : '', t.mc ? t.mc + '× meerkeuze' : '', t.two ? t.two + '× dubbel' : '', t.est ? t.est + '× schatting' : '', t.month ? t.month + '× maand' : ''].filter(Boolean).join(', ') + '</div>') +
         (x.exists && !bad ? '<div class="meta" style="color:#a05a00">⚠️ Er bestaat al een ronde met deze naam: die wordt vervangen (eventuele antwoorden/scores op die ronde worden gewist).</div>' : '') +
         ((r.errors.length || r.warnings.length) ? '<ul>' + r.errors.map(function (m) { return '<li class="e">❌ ' + esc(m) + '</li>'; }).join('') + r.warnings.map(function (m) { return '<li class="w">⚠️ ' + esc(m) + '</li>'; }).join('') + '</ul>' : '') +
         '<div style="margin-top:.6rem">' + (bad ? '' : '<button class="btn small teal" data-act="imp-one" data-i="' + i + '">' + (x.exists ? 'Vervangen' : 'Importeren') + '</button> ') +
@@ -727,12 +782,12 @@
         case 'prev': await goTo(curIdx() - 1); break;
         case 'drawer': drawerOpen ? closeDrawer() : openDrawer(); break;
         case 'jump': {
-            const target = Number(document.getElementById('jump').value);
-            if (!Number.isFinite(target) || !steps[target]) { toast('Kies eerst een stap in de lijst', 'err'); break; }
-            closeDrawer();
-            await goTo(target);
-            break;
-          }
+          const target = Number(document.getElementById('jump').value);
+          if (!Number.isFinite(target) || !steps[target]) { toast('Kies eerst een stap in de lijst', 'err'); break; }
+          closeDrawer();
+          await goTo(target);
+          break;
+        }
         case 'fullscreen':
           if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(function () { });
           break;
@@ -784,6 +839,10 @@
         }
       }
     } catch (e) { toast('Mislukt: ' + e.message, 'err'); }
+  });
+  document.addEventListener('change', function (ev) {
+    const t = ev.target.closest ? ev.target.closest('[data-act=setscore]') : null;
+    if (t) setScore(t.getAttribute('data-team'), Number(t.value));
   });
   document.addEventListener('keydown', function (ev) {
     if (ev.key === 'Enter' && ev.target.id === 'pinInput') { doLogin(); return; }

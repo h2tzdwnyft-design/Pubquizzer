@@ -116,6 +116,11 @@
     if (q.qtype === 'mc') {
       c1 = !!a1 && !!(key.a1 || [])[0] && a1.toUpperCase() === String(key.a1[0]).trim().toUpperCase();
       score = c1 ? p1 : 0;
+    } else if (q.qtype === 'month') {
+      c1 = !!PQ.monthNum(a1) && PQ.monthNum(a1) === Number((key.a1 || [])[0]);
+      score = c1 ? p1 : 0;
+    } else if (q.qtype === 'est') {
+      c1 = false; score = 0; // schattingen worden samen beoordeeld: zie PQ.gradeEstimates
     } else if (q.qtype === 'two') {
       c1 = PQ.matchAny(a1, key.a1);
       c2 = PQ.matchAny(a2, key.a2);
@@ -125,6 +130,32 @@
       score = c1 ? p1 : 0;
     }
     return { c1: c1, c2: c2, score: score };
+  };
+
+
+  // Schattingen: wie er het dichtst bij zit krijgt alle punten, wie er het verst naast zit 0.
+  // De teams daartussen krijgen een evenredig deel (per verschillende afstand een trapje, afgerond op halve punten).
+  PQ.gradeEstimates = function (q, key, answers, teamIds) {
+    const truth = PQ.parseNumber(key && key.a1 ? key.a1[0] : null);
+    const p = Number(q.points) || 0;
+    const out = {}, dists = [];
+    teamIds.forEach(function (id) {
+      const a = (answers || []).find(function (x) { return x.team_id === id; });
+      const g = a ? PQ.parseNumber(a.answer1) : null;
+      if (g === null || truth === null) out[id] = { score: 0, diff: null, guess: null, rank: null };
+      else { const d = Math.abs(g - truth); out[id] = { score: 0, diff: d, guess: g, rank: null }; dists.push(d); }
+    });
+    const levels = Array.from(new Set(dists)).sort(function (x, y) { return x - y; });
+    const n = levels.length;
+    teamIds.forEach(function (id) {
+      const o = out[id];
+      if (o.diff === null) return;
+      const i = levels.indexOf(o.diff);
+      const frac = n <= 1 ? 1 : (n - 1 - i) / (n - 1);
+      o.score = Math.round(p * frac * 2) / 2;
+      o.rank = i + 1;
+    });
+    return out;
   };
 
   PQ.scoreFor = function (q, c1, c2) {
@@ -224,9 +255,29 @@
   const TYPE_MAP = {
     open: 'open', open_vraag: 'open',
     meerkeuze: 'mc', mc: 'mc', multiple_choice: 'mc', keuze: 'mc',
-    dubbel: 'two', twee: 'two', twee_open: 'two', '2_open': 'two', two: 'two', dubbel_open: 'two'
+    dubbel: 'two', twee: 'two', twee_open: 'two', '2_open': 'two', two: 'two', dubbel_open: 'two',
+    schatting: 'est', schat: 'est', jaar: 'est', jaartal: 'est', getal: 'est', estimate: 'est',
+    maand: 'month', month: 'month'
   };
   const LETTERS = ['a', 'b', 'c', 'd', 'e', 'f'];
+
+
+  /* ---------- maanden en getallen ---------- */
+  PQ.MONTHS = ['Januari', 'Februari', 'Maart', 'April', 'Mei', 'Juni', 'Juli', 'Augustus', 'September', 'Oktober', 'November', 'December'];
+  PQ.MONTHS_SHORT = ['Jan', 'Feb', 'Mrt', 'Apr', 'Mei', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dec'];
+  PQ.monthNum = function (v) {
+    const t = String(v == null ? '' : v).trim().toLowerCase();
+    if (!t) return 0;
+    if (/^\d{1,2}$/.test(t)) { const n = Number(t); return n >= 1 && n <= 12 ? n : 0; }
+    const map = { jan: 1, feb: 2, mar: 3, maa: 3, mrt: 3, apr: 4, mei: 5, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, okt: 10, oct: 10, nov: 11, dec: 12 };
+    return map[t.slice(0, 3)] || 0;
+  };
+  PQ.parseNumber = function (v) {
+    const t = String(v == null ? '' : v).replace(/\s/g, '').replace(',', '.');
+    if (!/^-?\d+(\.\d+)?$/.test(t)) return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  };
 
   // rows: lijst objecten uit blad "Vragen"; ronde: lijst [veld, waarde] uit blad "Ronde"
   PQ.parseRound = function (rows, ronde) {
@@ -245,7 +296,7 @@
     }
 
     const questions = [];
-    const stats = { count: 0, points: 0, types: { open: 0, mc: 0, two: 0 } };
+    const stats = { count: 0, points: 0, types: { open: 0, mc: 0, two: 0, est: 0, month: 0 } };
 
     (rows || []).forEach(function (raw, idx) {
       const rowNo = idx + 2;
@@ -262,7 +313,7 @@
       let qtype = TYPE_MAP[headerKey(pick(r, ['type', 'vraagtype']))];
       if (!qtype) {
         const given = txt(pick(r, ['type', 'vraagtype']));
-        err(given ? 'type "' + given + '" is onbekend (gebruik open, meerkeuze of dubbel).' : 'type ontbreekt (open, meerkeuze of dubbel).');
+        err(given ? 'type "' + given + '" is onbekend (gebruik open, meerkeuze, dubbel, schatting of maand).' : 'type ontbreekt (open, meerkeuze, dubbel, schatting of maand).');
         return;
       }
 
@@ -288,6 +339,14 @@
         if (!letter) { err('juist_1 moet een letter zijn (A, B, …) of exact een van de opties.'); return; }
         if (letter.charCodeAt(0) - 65 >= options.length) { err('juist_1 (' + letter + ') bestaat niet bij de ingevulde opties.'); return; }
         q.a1 = [letter];
+      } else if (qtype === 'month') {
+        const mn = PQ.monthNum(splitAnswers(j1)[0] || '');
+        if (!mn) { err('juist_1 moet een maand zijn (bijvoorbeeld augustus of 8).'); return; }
+        q.a1 = [String(mn)];
+      } else if (qtype === 'est') {
+        const n = PQ.parseNumber(splitAnswers(j1)[0] || '');
+        if (n === null) { err('juist_1 moet een getal zijn (bijvoorbeeld 1985).'); return; }
+        q.a1 = [String(n)];
       } else if (qtype === 'two') {
         q.a1 = splitAnswers(j1);
         q.a2 = splitAnswers(j2);

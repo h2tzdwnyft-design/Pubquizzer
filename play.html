@@ -137,6 +137,16 @@
         const L = LETTERS[i];
         return '<button type="button" class="opt ' + L + (sel === L ? ' sel' : '') + '" data-action="mc" data-letter="' + L + '"><b>' + L + '</b><span>' + esc(o) + '</span></button>';
       }).join('') + '</div>';
+    } else if (q.qtype === 'month') {
+      const selM = myAns ? Number(myAns.answer1) : 0;
+      body = '<p style="color:#6b6a8f;margin:.2rem 0 .6rem">Kies de maand:</p><div class="months">' + PQ.MONTHS.map(function (m, i) {
+        return '<button type="button" class="mbtn m' + (i % 6) + (selM === i + 1 ? ' sel' : '') + '" data-action="month" data-m="' + (i + 1) + '">' + esc(PQ.MONTHS_SHORT[i]) + '</button>';
+      }).join('') + '</div>';
+    } else if (q.qtype === 'est') {
+      body = '<p style="color:#6b6a8f;margin:.2rem 0 0">🎯 Wie er het dichtst bij zit scoort het meest.</p>' +
+        '<label class="lbl" for="a1">Jullie schatting</label>' +
+        '<input id="a1" type="text" inputmode="decimal" autocomplete="off" placeholder="bijv. 1985" value="' + esc(myAns ? myAns.answer1 : '') + '">' +
+        '<button class="btn teal block" data-action="send" style="margin-top:1rem">Antwoord versturen</button>';
     } else if (q.qtype === 'two') {
       body = '<label class="lbl" for="a1">' + esc(q.label1 || 'Antwoord 1') + '</label>' +
         '<input id="a1" type="text" autocomplete="off" autocapitalize="sentences" value="' + esc(myAns ? myAns.answer1 : '') + '">' +
@@ -172,6 +182,7 @@
     let mine = '';
     if (myAns && (myAns.answer1 || myAns.answer2)) {
       let a1 = myAns.answer1 || '', a2 = myAns.answer2 || '';
+      if (q.qtype === 'month' && a1) a1 = PQ.MONTHS[Number(a1) - 1] || a1;
       if (q.qtype === 'mc' && a1) { const i = LETTERS.indexOf(String(a1).toUpperCase()); a1 = a1 + (q.options && q.options[i] ? ' – ' + q.options[i] : ''); }
       mine = '<div class="answer-box" style="background:#fff4c7"><div class="k">Jullie antwoord</div><div class="v">' + esc(a1) + (q.qtype === 'two' ? ' / ' + esc(a2) : '') + '</div></div>';
     } else mine = '<div class="answer-box"><div class="k">Jullie antwoord</div><div class="v">(niets ingevuld)</div></div>';
@@ -282,6 +293,9 @@
       const L = b.getAttribute('data-letter');
       document.querySelectorAll('.opt').forEach(function (o) { o.classList.toggle('sel', o === b); });
       saveAnswer(L, null);
+    } else if (a === 'month') {
+      document.querySelectorAll('.mbtn').forEach(function (o) { o.classList.toggle('sel', o === b); });
+      saveAnswer(b.getAttribute('data-m'), null);
     } else if (a === 'send') {
       const a1 = (document.getElementById('a1') || {}).value || '';
       const a2 = (document.getElementById('a2') || {}).value || '';

@@ -118,6 +118,13 @@ body.play #app { max-width: 560px; margin: 0 auto; padding: calc(env(safe-area-i
 .result { font-size: 1.6rem; font-weight: 900; text-align: center; margin: .6rem 0; }
 .result.good { color: #0a8f55; } .result.none { color: #c0225a; }
 
+/* maandkiezer (speler) */
+.months { display: grid; grid-template-columns: repeat(3, 1fr); gap: .6rem; }
+.mbtn { appearance: none; border: 4px solid transparent; font: inherit; font-weight: 900; font-size: 1.1rem; color: #fff; border-radius: 16px; padding: .85em .3em; cursor: pointer; box-shadow: 0 5px 0 rgba(0, 0, 0, .25); }
+.mbtn.m0 { background: var(--pink); } .mbtn.m1 { background: var(--blue); color: var(--ink); } .mbtn.m2 { background: var(--teal); color: var(--ink); }
+.mbtn.m3 { background: var(--purple); } .mbtn.m4 { background: var(--orange); } .mbtn.m5 { background: var(--yellow); color: var(--ink); }
+.mbtn.sel { border-color: #fff; outline: 4px solid var(--ink); transform: scale(1.04); }
+
 /* klassement */
 .board { list-style: none; margin: 0; padding: 0; display: grid; gap: .5rem; }
 .board li {
@@ -206,6 +213,16 @@ body.host.quiz #view { padding: 1.2rem 2rem 7.5rem; max-width: none; }
 .sp-wrap.wide { width: min(640px, 92vw); }
 .sp-wrap iframe { position: absolute; inset: 0; width: 100% !important; height: 100% !important; border: 0; }
 .sp-wrap .yt-cover { z-index: 2; }
+
+/* compacte weergave bij muziekvragen */
+.stage.compact { min-height: 0; justify-content: flex-start; padding-top: .3rem; }
+.stage.compact .head { margin-bottom: .2rem; }
+.stage.compact .big-q { font-size: clamp(1.2rem, 2.6vw, 2.3rem) !important; margin: .1em auto .35em; }
+.stage.compact .big-a { font-size: clamp(1.6rem, 3.8vw, 3.6rem); padding: .1em .6em; margin: .1em; }
+.stage.compact .media { margin: .2rem auto .3rem; }
+.stage.compact .chips { margin: .5rem 0 .2rem; }
+.stage.compact .sub { font-size: clamp(1rem, 1.8vw, 1.6rem); }
+.stage.compact .counter { margin-top: .4rem; }
 
 /* besturingsbalk */
 #controls {

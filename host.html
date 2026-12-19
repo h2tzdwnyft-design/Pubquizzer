@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="nl">
-<head>
+<head><meta name="MSRAI_Label_c3feb43e-95d4-42a1-ae97-85d136991a95_AI_Disclosure" content="Made with AI">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pubquizzer – hostscherm</title>
@@ -146,7 +146,7 @@
     refreshView();
   }
   function refreshView() {
-    if (tab === 'quiz') { updateStage(); updateControls(); if (drawerOpen) renderDrawer(); }
+    if (tab === 'quiz') { updateStage(); updateControls(); if (drawerOpen) updateDrawer(); }
     else if (tab === 'teams') {
       const sig = teams.map(function (t) { return t.id + t.name; }).join('|');
       if (sig !== lastTeamsSig) renderTeams();
@@ -522,37 +522,69 @@
   }
 
   /* ---------- controle-paneel ---------- */
-  function openDrawer() { drawerOpen = true; renderDrawer(); document.getElementById('drawer').classList.add('open'); }
+  let drawerSig = '', jumpSig = '';
+  function openDrawer() {
+    drawerOpen = true; drawerSig = ''; jumpSig = '';
+    buildDrawer();
+    document.getElementById('drawer').classList.add('open');
+  }
   function closeDrawer() { drawerOpen = false; document.getElementById('drawer').classList.remove('open'); }
-  function renderDrawer() {
+
+  // Skelet van het paneel: wordt maar 1x getekend, zodat je keuze in "Spring naar" blijft staan
+  function buildDrawer() {
+    document.getElementById('drawer').innerHTML =
+      '<div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0">Controle</h3>' +
+      '<button class="btn small ghost" style="color:#14123a;border-color:#14123a" data-act="drawer">Sluiten ✕</button></div>' +
+      '<label class="lbl" style="color:#2d1b8f" for="jump">Spring naar</label>' +
+      '<div style="display:flex;gap:.5rem"><select id="jump"></select><button class="btn small teal" data-act="jump">Ga</button></div>' +
+      '<h3 style="margin-top:1.2rem">Nakijken</h3><div id="gradeBox"></div>';
+    fillJump(true);
+    updateDrawer();
+  }
+
+  // Opties van het menu; behoudt de gekozen waarde en verandert niets terwijl je het menu gebruikt
+  function fillJump(force) {
+    const sel = document.getElementById('jump');
+    if (!sel) return;
+    const sig = steps.map(function (x) { return x.label; }).join('|');
+    if (!force && sig === jumpSig) return;
+    if (!force && document.activeElement === sel) return;
+    const keep = force ? String(curIdx()) : sel.value;
+    jumpSig = sig;
+    sel.innerHTML = steps.map(function (x, i) { return '<option value="' + i + '">' + esc(x.label) + '</option>'; }).join('');
+    sel.value = steps[Number(keep)] ? keep : String(curIdx());
+  }
+
+  // Alleen het nakijkgedeelte wordt live bijgewerkt (en alleen als er iets veranderd is)
+  function gradeHTML() {
     const s = curStep();
-    let h = '<div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0">Controle</h3><button class="btn small ghost" style="color:#14123a;border-color:#14123a" data-act="drawer">Sluiten ✕</button></div>';
-    h += '<label class="lbl" style="color:#2d1b8f" for="jump">Spring naar</label><div style="display:flex;gap:.5rem"><select id="jump">' +
-      steps.map(function (x, i) { return '<option value="' + i + '"' + (i === curIdx() ? ' selected' : '') + '>' + esc(x.label) + '</option>'; }).join('') +
-      '</select><button class="btn small teal" data-act="jump">Ga</button></div>';
-    h += '<h3 style="margin-top:1.2rem">Nakijken</h3>';
     if (!s || s.phase !== 'reveal') {
-      h += '<p style="color:#6b6a8f">Hier kun je na het tonen van een antwoord per team nakijken en een beoordeling aanpassen (bijv. een spelling die de computer niet herkende).</p>';
-    } else {
-      const q = s.q;
-      h += '<table class="t"><thead><tr><th>Team</th><th>Antwoord</th><th>Goed?</th><th>Pt</th></tr></thead><tbody>';
-      h += teams.map(function (t) {
-        const a = answersCur.find(function (x) { return x.team_id === t.id; });
-        const g = grades.find(function (x) { return x.team_id === t.id && x.question_id === q.id; });
-        const ans1 = a ? String(a.answer1 || '') : '', ans2 = a ? String(a.answer2 || '') : '';
-        let shown1 = ans1;
-        if (q.qtype === 'mc' && ans1) shown1 = ans1 + ' – ' + ((q.options || [])[ans1.toUpperCase().charCodeAt(0) - 65] || '');
-        const tg = function (part, val) {
-          const cls = val ? 'y' : 'n';
-          return '<button class="tg ' + cls + '" data-act="toggle" data-team="' + t.id + '" data-part="' + part + '">' + (val ? '✓' : '✗') + (q.qtype === 'two' ? part : '') + '</button> ';
-        };
-        return '<tr><td><b>' + esc(t.name) + '</b>' + (g && g.manual ? ' <small title="handmatig aangepast">✎</small>' : '') + '</td><td>' +
-          (shown1 ? esc(shown1) : '<i style="color:#999">–</i>') + (q.qtype === 'two' ? '<br>' + (ans2 ? esc(ans2) : '<i style="color:#999">–</i>') : '') +
-          '</td><td>' + tg(1, g && g.correct1) + (q.qtype === 'two' ? tg(2, g && g.correct2) : '') + '</td><td>' + PQ.fmt(g ? g.score : 0) + '</td></tr>';
-      }).join('') || '<tr><td colspan="4">Geen teams.</td></tr>';
-      h += '</tbody></table>';
+      return '<p style="color:#6b6a8f">Hier kun je na het tonen van een antwoord per team nakijken en een beoordeling aanpassen (bijv. een spelling die de computer niet herkende).</p>';
     }
-    document.getElementById('drawer').innerHTML = h;
+    const q = s.q;
+    let h = '<table class="t"><thead><tr><th>Team</th><th>Antwoord</th><th>Goed?</th><th>Pt</th></tr></thead><tbody>';
+    h += teams.map(function (t) {
+      const a = answersCur.find(function (x) { return x.team_id === t.id; });
+      const g = grades.find(function (x) { return x.team_id === t.id && x.question_id === q.id; });
+      const ans1 = a ? String(a.answer1 || '') : '', ans2 = a ? String(a.answer2 || '') : '';
+      let shown1 = ans1;
+      if (q.qtype === 'mc' && ans1) shown1 = ans1 + ' – ' + ((q.options || [])[ans1.toUpperCase().charCodeAt(0) - 65] || '');
+      const tg = function (part, val) {
+        const cls = val ? 'y' : 'n';
+        return '<button class="tg ' + cls + '" data-act="toggle" data-team="' + t.id + '" data-part="' + part + '">' + (val ? '✓' : '✗') + (q.qtype === 'two' ? part : '') + '</button> ';
+      };
+      return '<tr><td><b>' + esc(t.name) + '</b>' + (g && g.manual ? ' <small title="handmatig aangepast">✎</small>' : '') + '</td><td>' +
+        (shown1 ? esc(shown1) : '<i style="color:#999">–</i>') + (q.qtype === 'two' ? '<br>' + (ans2 ? esc(ans2) : '<i style="color:#999">–</i>') : '') +
+        '</td><td>' + tg(1, g && g.correct1) + (q.qtype === 'two' ? tg(2, g && g.correct2) : '') + '</td><td>' + PQ.fmt(g ? g.score : 0) + '</td></tr>';
+    }).join('') || '<tr><td colspan="4">Geen teams.</td></tr>';
+    return h + '</tbody></table>';
+  }
+  function updateDrawer() {
+    const box = document.getElementById('gradeBox');
+    if (!box) return;
+    const html = gradeHTML();
+    if (html !== drawerSig) { drawerSig = html; box.innerHTML = html; }
+    fillJump(false);
   }
   async function toggleGrade(teamId, part) {
     const s = curStep();
@@ -694,7 +726,13 @@
         case 'next': await goTo(curIdx() + 1); break;
         case 'prev': await goTo(curIdx() - 1); break;
         case 'drawer': drawerOpen ? closeDrawer() : openDrawer(); break;
-        case 'jump': closeDrawer(); await goTo(Number(document.getElementById('jump').value)); break;
+        case 'jump': {
+            const target = Number(document.getElementById('jump').value);
+            if (!Number.isFinite(target) || !steps[target]) { toast('Kies eerst een stap in de lijst', 'err'); break; }
+            closeDrawer();
+            await goTo(target);
+            break;
+          }
         case 'fullscreen':
           if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(function () { });
           break;

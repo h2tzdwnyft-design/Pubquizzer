@@ -10,7 +10,9 @@
 <body class="host quiz">
 <div class="topbar" id="topbar">
   <div id="logo"></div>
+  <button class="quizpill hidden" id="quizPill" data-tab="quizzes" title="Andere quiz kiezen"></button>
   <div class="tabs" id="tabs">
+    <button class="tab" data-tab="quizzes">🎪 Mijn quizzen</button>
     <button class="tab on" data-tab="quiz">📺 Quiz</button>
     <button class="tab" data-tab="rounds">🎼 Rondes &amp; Excel</button>
     <button class="tab" data-tab="teams">👥 Teams</button>
@@ -56,6 +58,8 @@
   let tab = 'quiz';
   let rounds = [], steps = [], keys = {};
   let game = null, teams = [], grades = [], answersCur = [];
+  let quizzes = [], allRounds = [], allQuestions = [], allTeams = [];
+  let activeQuizId = null, quizChanged = false, lastQuizzesSig = '', lastPollError = '';
   let stageKey = '', lastLive = {}, lastTeamsSig = '';
   let imports = [];
   let navBusy = false, drawerOpen = false;
@@ -86,6 +90,7 @@
   function loginView() {
     document.getElementById('controls').classList.add('hidden');
     document.getElementById('tabs').classList.add('hidden');
+    document.getElementById('quizPill').classList.add('hidden');
     view.innerHTML = '<div class="center" style="padding-top:8vh">' + PQ.logoHTML('big') + '</div>' +
       '<div class="card" style="margin-top:1.5rem"><h2>Host-pincode</h2>' +
       '<p>Dit is de pincode die je in <b>supabase_setup.sql</b> hebt ingesteld (standaard 1234).</p>' +
@@ -113,8 +118,10 @@
     const q = await sb.from('pq_questions').select('*').order('pos');
     if (r.error) throw r.error;
     if (q.error) throw q.error;
-    rounds = (r.data || []).map(function (x) {
-      return Object.assign({}, x, { questions: (q.data || []).filter(function (y) { return y.round_id === x.id; }).sort(function (a, b) { return a.pos - b.pos; }) });
+    allRounds = r.data || [];
+    allQuestions = q.data || [];
+    rounds = allRounds.filter(function (x) { return x.quiz_id === activeQuizId; }).map(function (x) {
+      return Object.assign({}, x, { questions: allQuestions.filter(function (y) { return y.round_id === x.id; }).sort(function (a, b) { return a.pos - b.pos; }) });
     });
     steps = PQ.buildSteps(rounds);
   }
@@ -130,32 +137,55 @@
 
   async function poll() {
     try {
-      const g = await sb.from('pq_game').select('*').eq('id', 1).maybeSingle();
-      if (g.error) throw g.error;
-      game = g.data;
-      const t = await sb.from('pq_teams').select('id,name,created_at').order('created_at');
+      const qz = await sb.from('pq_quizzes').select('*').order('created_at');
+      if (qz.error) throw qz.error;
+      quizzes = qz.data || [];
+      game = quizzes.find(function (z) { return z.is_active; }) || null;
+      const newId = game ? game.id : null;
+      if (newId !== activeQuizId) {
+        // andere quiz actief geworden: rondes en sleutels van die quiz laden
+        const prev = activeQuizId;
+        activeQuizId = newId;
+        try { await loadContent(); await loadKeys(); } catch (e) { activeQuizId = prev; throw e; }
+        stageKey = ''; lastLive = {}; lastTeamsSig = ''; imports = []; quizChanged = true;
+        unmountMedia(); closeDrawer();
+      }
+      const t = await sb.from('pq_teams').select('id,name,quiz_id,created_at').order('created_at');
       const gr = await sb.from('pq_grades').select('*');
-      if (!t.error) teams = t.data || [];
+      if (!t.error) allTeams = t.data || [];
+      teams = allTeams.filter(function (x) { return x.quiz_id === activeQuizId; });
       if (!gr.error) grades = gr.data || [];
-      const s = curStep();
       if (game && game.question_id && (game.phase === 'question' || game.phase === 'reveal')) {
         const a = await sb.from('pq_answers').select('*').eq('question_id', game.question_id);
         if (!a.error) answersCur = a.data || [];
       } else answersCur = [];
-    } catch (e) { console.warn(e); return; }
+      lastPollError = '';
+    } catch (e) { console.warn(e); lastPollError = (e && e.message) || String(e); return false; }
     refreshView();
+    return true;
+  }
+  function updatePill() {
+    const p = document.getElementById('quizPill');
+    if (!p) return;
+    p.classList.remove('hidden');
+    p.textContent = '🎪 ' + (game ? game.name : 'Geen quiz gekozen');
   }
   function refreshView() {
+    updatePill();
+    if (quizChanged) { quizChanged = false; if (tab === 'rounds') { renderRounds(); return; } }
     if (tab === 'quiz') { updateStage(); updateControls(); if (drawerOpen) updateDrawer(); }
     else if (tab === 'teams') {
-      const sig = teams.map(function (t) { return t.id + t.name; }).join('|');
+      const sig = (game ? game.id : '') + '|' + teams.map(function (t) { return t.id + t.name; }).join('|');
       if (sig !== lastTeamsSig) renderTeams();
+    } else if (tab === 'quizzes') {
+      const inp = document.getElementById('newQuizName');
+      if (quizzesSig() !== lastQuizzesSig && document.activeElement !== inp) renderQuizzes();
     }
   }
 
   /* ---------- navigatie door de quiz ---------- */
   async function gradeQuestion(q) {
-    const fresh = await sb.from('pq_teams').select('id');
+    const fresh = await sb.from('pq_teams').select('id').eq('quiz_id', activeQuizId);
     const ans = await sb.from('pq_answers').select('*').eq('question_id', q.id);
     const old = await sb.from('pq_grades').select('*').eq('question_id', q.id);
     if (fresh.error || ans.error) throw new Error('Kon antwoorden niet ophalen.');
@@ -193,19 +223,19 @@
   }
 
   async function goTo(i) {
-    if (navBusy || !steps.length) return;
+    if (navBusy || !steps.length || !activeQuizId) return;
     navBusy = true;
     try {
       i = Math.max(0, Math.min(steps.length - 1, i));
       const s = steps[i];
       const st = { phase: s.phase, step_index: i, round_id: s.round ? s.round.id : null, question_id: s.q ? s.q.id : null, reveal: null };
       if (s.phase === 'reveal') {
-        await rpc('pq_set_game', { p_pin: pin, p_state: st }); // sluit de vraag eerst
+        await rpc('pq_set_game', { p_pin: pin, p_quiz_id: activeQuizId, p_state: st }); // sluit de vraag eerst
         if (!keys[s.q.id]) await loadKeys();
         await gradeQuestion(s.q);
         st.reveal = buildReveal(s.q);
       }
-      await rpc('pq_set_game', { p_pin: pin, p_state: st });
+      await rpc('pq_set_game', { p_pin: pin, p_quiz_id: activeQuizId, p_state: st });
       await poll();
     } catch (e) { toast('Mislukt: ' + e.message, 'err'); }
     navBusy = false;
@@ -221,6 +251,7 @@
     if (t !== 'quiz') { unmountMedia(); closeDrawer(); }
     if (t === 'quiz') { view.innerHTML = '<div id="stage"></div>'; updateStage(); updateControls(); }
     else if (t === 'rounds') renderRounds();
+    else if (t === 'quizzes') renderQuizzes();
     else renderTeams();
   }
 
@@ -244,6 +275,7 @@
     switch (s.phase) {
       case 'lobby':
         return '<div class="stage"><div>' + PQ.logoHTML('big') + '</div>' +
+          '<div class="head"><span class="pill pts">' + esc(game.name) + '</span></div>' +
           '<p class="sub">Doe mee op je telefoon! Scan de QR-code of ga naar</p>' +
           '<div class="url">' + esc(joinUrl) + '</div>' +
           '<div style="margin:1.2rem 0"><div class="qr" id="qr"></div></div>' +
@@ -304,12 +336,17 @@
     const stage = document.getElementById('stage');
     if (!stage) return;
     if (!game || !steps.length) {
-      const k = 'empty';
-      if (stageKey !== k) { stageKey = k; unmountMedia(); stage.innerHTML = '<div class="stage"><div>' + PQ.logoHTML('big') + '</div><p class="sub">Nog geen rondes. Ga naar <b>Rondes &amp; Excel</b> om een ronde te uploaden.</p></div>'; }
+      const k = game ? 'empty' : 'noquiz';
+      if (stageKey !== k) {
+        stageKey = k; unmountMedia();
+        stage.innerHTML = '<div class="stage"><div>' + PQ.logoHTML('big') + '</div>' + (game
+          ? '<div class="head"><span class="pill pts">' + esc(game.name) + '</span></div><p class="sub">Nog geen rondes in deze quiz. Ga naar <b>Rondes &amp; Excel</b> om een ronde te uploaden.</p>'
+          : '<p class="sub">Nog geen quiz gekozen. Ga naar <b>Mijn quizzen</b> om een quiz te kiezen of te maken.</p>') + '</div>';
+      }
       return;
     }
     const s = curStep();
-    const key = [s.phase, curIdx(), s.q ? s.q.id : '', rounds.length, game.updated_at].join(':');
+    const key = [game.id, s.phase, curIdx(), s.q ? s.q.id : '', rounds.length, game.updated_at].join(':');
     if (stageKey !== key) {
       stageKey = key; lastLive = {};
       unmountMedia();
@@ -668,7 +705,8 @@
   }
 
   function renderRounds() {
-    let h = '<div class="card wide"><h2>Rondes</h2>';
+    if (!game) { view.innerHTML = noQuizHTML(); return; }
+    let h = '<div class="card wide"><h2>Rondes in “' + esc(game.name) + '”</h2>';
     if (!rounds.length) h += '<p style="color:#6b6a8f">Nog geen rondes. Upload hieronder een Excel-bestand.</p>';
     h += '<div class="list">' + rounds.map(function (r, i) {
       const tot = r.questions.reduce(function (a, q) { return a + PQ.maxPoints(q); }, 0);
@@ -740,7 +778,8 @@
     const x = imports[i];
     if (!x || x.res.errors.length) return;
     try {
-      await rpc('pq_save_round', { p_pin: pin, p_round: x.res.payload });
+      if (!activeQuizId) throw new Error('Kies eerst een quiz (tabblad Mijn quizzen)');
+      await rpc('pq_save_round', { p_pin: pin, p_quiz_id: activeQuizId, p_round: x.res.payload });
       toast('Ronde "' + x.res.name + '" opgeslagen ✓', 'ok');
       imports[i] = null;
     } catch (e) { toast('Importeren mislukt: ' + e.message, 'err'); return false; }
@@ -756,16 +795,96 @@
 
   /* ---------- TEAMS ---------- */
   function renderTeams() {
-    lastTeamsSig = teams.map(function (t) { return t.id + t.name; }).join('|');
-    let h = '<div class="card wide"><h2>Teams (' + teams.length + ')</h2>' +
+    if (!game) { view.innerHTML = noQuizHTML(); return; }
+    lastTeamsSig = game.id + '|' + teams.map(function (t) { return t.id + t.name; }).join('|');
+    let h = '<div class="card wide"><h2>Teams (' + teams.length + ') in “' + esc(game.name) + '”</h2>' +
       '<p style="color:#6b6a8f">Spelers melden zich aan via: <b>' + esc(joinUrl) + '</b></p><div class="list">' +
       (teams.map(function (t) { return '<div class="row"><div class="grow"><b>' + esc(t.name) + '</b></div><button class="btn small" style="background:#c0225a" data-act="delteam" data-id="' + t.id + '">Verwijderen</button></div>'; }).join('') || '<p style="color:#6b6a8f">Nog geen teams.</p>') +
       '</div></div>' +
       '<div class="card wide"><h2>Opnieuw beginnen</h2>' +
-      '<p style="color:#6b6a8f">Handig na het oefenen met dummyvragen. Je rondes en vragen blijven altijd bewaard.</p>' +
+      '<p style="color:#6b6a8f">Geldt alleen voor de quiz “' + esc(game.name) + '”. Andere quizzen blijven ongemoeid en je rondes en vragen blijven altijd bewaard.</p>' +
       '<button class="btn yellow" data-act="reset-keep">Scores &amp; antwoorden wissen (teams blijven)</button> ' +
       '<button class="btn" style="background:#c0225a" data-act="reset-all">Alles wissen (ook teams)</button></div>';
     view.innerHTML = h;
+  }
+
+  /* ---------- MIJN QUIZZEN ---------- */
+  function noQuizHTML() {
+    return '<div class="card wide"><h2>Nog geen quiz gekozen</h2><p style="color:#6b6a8f">Kies of maak eerst een quiz.</p>' +
+      '<button class="btn teal" data-tab="quizzes">🎪 Naar Mijn quizzen</button></div>';
+  }
+  function quizStats(z) {
+    const rs = allRounds.filter(function (r) { return r.quiz_id === z.id; });
+    const ids = {};
+    rs.forEach(function (r) { ids[r.id] = 1; });
+    return {
+      rounds: rs.length,
+      questions: allQuestions.filter(function (q) { return ids[q.round_id]; }).length,
+      teams: allTeams.filter(function (t) { return t.quiz_id === z.id; }).length
+    };
+  }
+  function quizzesSig() {
+    return quizzes.map(function (z) { const st = quizStats(z); return [z.id, z.name, z.is_active, st.rounds, st.questions, st.teams].join(':'); }).join('|');
+  }
+  function renderQuizzes() {
+    const typed = (document.getElementById('newQuizName') || {}).value || '';
+    lastQuizzesSig = quizzesSig();
+    let h = '<div class="card wide"><h2>Mijn quizzen</h2>' +
+      '<p style="color:#6b6a8f">Elke quiz heeft eigen rondes, teams en scores. Spelers melden zich aan bij de <b>actieve</b> quiz. De voortgang van een quiz blijft bewaard als je tussendoor een andere quiz kiest.</p><div class="list">';
+    h += quizzes.map(function (z) {
+      const st = quizStats(z);
+      return '<div class="row' + (z.is_active ? ' activeq' : '') + '"><div class="grow"><b>' + esc(z.name) + '</b> ' +
+        (z.is_active ? '<span class="badge-live">● actief</span>' : '') +
+        '<div class="meta">' + st.rounds + ' rondes · ' + st.questions + ' vragen · ' + st.teams + ' teams</div></div>' +
+        (z.is_active ? '<button class="btn small teal" data-act="gotoquiz">📺 Naar de quiz</button>'
+                     : '<button class="btn small teal" data-act="playquiz" data-id="' + z.id + '">▶ Kies deze quiz</button>') +
+        '<button class="tg" data-act="renamequiz" data-id="' + z.id + '">✎ Naam</button>' +
+        '<button class="btn small" style="background:#c0225a" data-act="delquiz" data-id="' + z.id + '">🗑 Verwijderen</button></div>';
+    }).join('') || '<p style="color:#6b6a8f">Nog geen quizzen. Maak hieronder je eerste quiz.</p>';
+    h += '</div></div><div class="card wide"><h2>Nieuwe quiz</h2>' +
+      '<label class="lbl" for="newQuizName" style="color:#2d1b8f">Naam van de quiz</label>' +
+      '<input type="text" id="newQuizName" maxlength="40" autocomplete="off" placeholder="bijv. Oudejaars pubquiz">' +
+      '<button class="btn teal" data-act="newquiz" style="margin-top:.8rem">+ Quiz maken en openen</button></div>';
+    view.innerHTML = h;
+    const inp = document.getElementById('newQuizName');
+    if (inp) inp.value = typed;
+  }
+  async function createQuiz() {
+    const inp = document.getElementById('newQuizName');
+    const name = ((inp && inp.value) || '').trim();
+    if (!name) { toast('Geef de quiz een naam', 'err'); return; }
+    const id = await rpc('pq_create_quiz', { p_pin: pin, p_name: name });
+    await rpc('pq_set_active', { p_pin: pin, p_quiz_id: id });
+    await poll();
+    toast('Quiz “' + name + '” is gemaakt en geopend. Upload nu je rondes.', 'ok');
+    setTab('rounds');
+  }
+  async function playQuiz(id) {
+    const z = quizzes.find(function (x) { return x.id === id; });
+    if (!z) return;
+    await rpc('pq_set_active', { p_pin: pin, p_quiz_id: id });
+    await poll();
+    toast('Quiz “' + z.name + '” is nu actief', 'ok');
+    setTab('quiz');
+  }
+  async function renameQuiz(id) {
+    const z = quizzes.find(function (x) { return x.id === id; });
+    if (!z) return;
+    const nm = prompt('Nieuwe naam voor deze quiz:', z.name);
+    if (nm === null) return;
+    await rpc('pq_rename_quiz', { p_pin: pin, p_quiz_id: id, p_name: nm });
+    await poll();
+    renderQuizzes();
+  }
+  async function deleteQuiz(id) {
+    const z = quizzes.find(function (x) { return x.id === id; });
+    if (!z) return;
+    const st = quizStats(z);
+    if (!confirm('Quiz “' + z.name + '” verwijderen?\n\nDit wist ook de ' + st.rounds + ' rondes, ' + st.teams + ' teams en alle scores van deze quiz. Dit kan niet ongedaan worden gemaakt.')) return;
+    await rpc('pq_delete_quiz', { p_pin: pin, p_quiz_id: id });
+    await poll();
+    toast('Quiz verwijderd', 'ok');
+    renderQuizzes();
   }
 
   /* ---------- klikken ---------- */
@@ -778,6 +897,11 @@
       switch (a) {
         case 'login': await doLogin(); break;
         case 'logout': localStorage.removeItem('pq_pin'); pin = ''; location.reload(); break;
+        case 'newquiz': await createQuiz(); break;
+        case 'playquiz': await playQuiz(t.getAttribute('data-id')); break;
+        case 'gotoquiz': setTab('quiz'); break;
+        case 'renamequiz': await renameQuiz(t.getAttribute('data-id')); break;
+        case 'delquiz': await deleteQuiz(t.getAttribute('data-id')); break;
         case 'next': await goTo(curIdx() + 1); break;
         case 'prev': await goTo(curIdx() - 1); break;
         case 'drawer': drawerOpen ? closeDrawer() : openDrawer(); break;
@@ -831,7 +955,7 @@
         case 'reset-keep': case 'reset-all': {
           const all = a === 'reset-all';
           if (confirm(all ? 'ALLES wissen: teams, antwoorden en scores?' : 'Alle antwoorden en scores wissen? (teams blijven)')) {
-            await rpc('pq_reset_game', { p_pin: pin, p_keep_teams: !all });
+            await rpc('pq_reset_game', { p_pin: pin, p_quiz_id: activeQuizId, p_keep_teams: !all });
             toast('Quiz teruggezet naar de lobby', 'ok');
             await poll(); renderTeams();
           }
@@ -846,6 +970,7 @@
   });
   document.addEventListener('keydown', function (ev) {
     if (ev.key === 'Enter' && ev.target.id === 'pinInput') { doLogin(); return; }
+    if (ev.key === 'Enter' && ev.target.id === 'newQuizName') { createQuiz().catch(function (e) { toast('Mislukt: ' + e.message, 'err'); }); return; }
     if (tab !== 'quiz' || drawerOpen) return;
     if (/INPUT|SELECT|TEXTAREA/.test(ev.target.tagName)) return;
     if (ev.key === ' ' && ev.target.tagName === 'BUTTON') return;
@@ -858,22 +983,24 @@
   async function start() {
     document.getElementById('tabs').classList.remove('hidden');
     view.innerHTML = '<div class="spinner"></div>';
-    try {
-      await loadContent();
-      await loadKeys();
-      await poll();
-    } catch (e) {
-      view.innerHTML = '<div class="card"><h2>Kon gegevens niet laden</h2><p>' + esc(e.message || e) + '</p><p>Heb je <b>supabase_setup.sql</b> uitgevoerd in Supabase?</p></div>';
+    const chk = await sb.from('pq_quizzes').select('id').limit(1);
+    if (chk.error) {
+      view.innerHTML = '<div class="card"><h2>Database nog niet bijgewerkt</h2><p>' + esc(chk.error.message || '') + '</p>' +
+        '<p>Voer eerst <b>supabase_update_v3.sql</b> uit in Supabase (SQL Editor → New query → plakken → Run) en ververs daarna deze pagina.</p></div>';
       return;
     }
-    setTab('quiz');
+    if (!(await poll())) {
+      view.innerHTML = '<div class="card"><h2>Kon gegevens niet laden</h2><p>' + esc(lastPollError) + '</p></div>';
+      return;
+    }
+    setTab(game ? 'quiz' : 'quizzes');
     if (!started) {
       started = true;
       setInterval(poll, 2500);
       document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(); });
       try {
         const ch = sb.channel('pq-host');
-        ['pq_teams', 'pq_answers', 'pq_grades', 'pq_game'].forEach(function (tb) {
+        ['pq_teams', 'pq_answers', 'pq_grades', 'pq_quizzes'].forEach(function (tb) {
           ch.on('postgres_changes', { event: '*', schema: 'public', table: tb }, function () { poll(); });
         });
         ch.subscribe();

@@ -31,7 +31,7 @@
 
   let team = null;
   try { team = JSON.parse(localStorage.getItem('pq_team') || 'null'); } catch (e) { team = null; }
-  let game = null, curQ = null, curRound = null, myAns = null;
+  let game = null, quizId = null, curQ = null, curRound = null, myAns = null;
   let teams = [], grades = [], qList = [];
   let online = true, busy = false, lastHtml = '', lastKey = '', saveTimer = null, joinMsg = '';
 
@@ -40,16 +40,28 @@
     if (t) localStorage.setItem('pq_team', JSON.stringify(t)); else localStorage.removeItem('pq_team');
   }
 
+  function resetForQuiz() {
+    curQ = null; curRound = null; myAns = null; teams = []; grades = []; qList = []; lastHtml = ''; lastKey = '';
+  }
+
   /* ---------- gegevens ophalen ---------- */
   async function refresh() {
     if (busy) return;
     busy = true;
     try {
-      const g = await sb.from('pq_game').select('*').eq('id', 1).maybeSingle();
+      const g = await sb.from('pq_quizzes').select('*').eq('is_active', true);
       if (g.error) throw g.error;
-      if (!g.data) throw new Error('Database is nog niet ingesteld (voer supabase_setup.sql uit).');
+      const act = (g.data || [])[0] || null;
+      if (!act) {
+        // er is op dit moment geen actieve quiz
+        if (game || quizId) resetForQuiz();
+        game = null; quizId = null; online = true; busy = false;
+        render();
+        return;
+      }
+      if (act.id !== quizId) { resetForQuiz(); quizId = act.id; game = null; }   // andere quiz: opnieuw beginnen
       const prevUpdated = game && game.updated_at;
-      game = g.data;
+      game = act;
       const changed = prevUpdated !== game.updated_at;
 
       if (game.question_id) {
@@ -72,7 +84,7 @@
 
       if (['lobby', 'reveal', 'scores', 'final'].indexOf(game.phase) >= 0 || team) {
         const [t, gr] = await Promise.all([
-          sb.from('pq_teams').select('id,name').order('created_at'),
+          sb.from('pq_teams').select('id,name').eq('quiz_id', quizId).order('created_at'),
           sb.from('pq_grades').select('team_id,question_id,score')
         ]);
         if (!t.error) teams = t.data || [];
@@ -106,7 +118,7 @@
   }
 
   function joinHTML() {
-    return '<div class="center" style="padding-top:6vh">' + PQ.logoHTML('big') + '<p class="sub" style="margin:.3em 0 1.4rem">Oudejaars pubquiz 🎉</p></div>' +
+    return '<div class="center" style="padding-top:6vh">' + PQ.logoHTML('big') + '<p class="sub" style="margin:.3em 0 1.4rem">' + esc(game ? game.name : 'Pubquiz') + ' 🎉</p></div>' +
       '<div class="card"><h2>Doe mee!</h2>' +
       '<label class="lbl" for="teamname">Kies een teamnaam (of je eigen naam)</label>' +
       '<input id="teamname" type="text" maxlength="30" autocomplete="off" placeholder="bijv. De Quizzlies">' +
@@ -216,7 +228,15 @@
   }
 
   function render() {
-    if (!game) return;
+    if (!game) {
+      if (lastKey !== 'noquiz') {
+        app.innerHTML = '<div class="center" style="padding-top:6vh">' + PQ.logoHTML('big') + '</div>' +
+          '<div class="card center" style="margin-top:1.5rem"><h2>Nog geen quiz actief</h2><p>De host moet eerst een quiz starten. Houd deze pagina open.</p>' +
+          '<div class="spinner" style="border-color:#e6e3ff;border-top-color:#ff3d8b"></div></div>';
+        lastKey = 'noquiz'; lastHtml = '';
+      }
+      return;
+    }
     if (!team) {
       const key = 'join';
       if (lastKey !== key) { app.innerHTML = joinHTML(); lastKey = key; lastHtml = ''; }
@@ -253,15 +273,18 @@
     const input = document.getElementById('teamname');
     const name = (input.value || '').trim();
     if (!name) { joinMsg = 'Vul een naam in.'; lastKey = ''; render(); return; }
+    if (!quizId) { joinMsg = 'Er is nog geen quiz actief.'; lastKey = ''; render(); return; }
     const id = PQ.uuid();
-    const ins = await sb.from('pq_teams').insert({ id: id, name: name });
+    const ins = await sb.from('pq_teams').insert({ id: id, name: name, quiz_id: quizId });
     if (ins.error) {
       if (ins.error.code === '23505') {
-        const ex = await sb.from('pq_teams').select('id,name').ilike('name', name.replace(/[%_]/g, '\\$&')).maybeSingle();
+        const ex = await sb.from('pq_teams').select('id,name').eq('quiz_id', quizId).ilike('name', name.replace(/[%_]/g, '\\$&')).maybeSingle();
         if (ex.data && confirm('De naam "' + ex.data.name + '" bestaat al. Ben jij dit team (opnieuw inloggen)?')) {
           setTeam({ id: ex.data.id, name: ex.data.name }); joinMsg = ''; lastKey = ''; await refresh(); return;
         }
         joinMsg = 'Deze naam is al bezet, kies een andere.';
+      } else if (ins.error.code === '42501' || /row-level/i.test(ins.error.message || '')) {
+        joinMsg = 'Deze quiz is niet meer actief. Ververs de pagina.';
       } else joinMsg = 'Aanmelden mislukt: ' + ins.error.message;
       lastKey = ''; render(); return;
     }
@@ -325,7 +348,7 @@
   setInterval(refresh, 2500);
   document.addEventListener('visibilitychange', function () { if (!document.hidden) refresh(); });
   try {
-    sb.channel('pq-play').on('postgres_changes', { event: '*', schema: 'public', table: 'pq_game' }, function () { refresh(); }).subscribe();
+    sb.channel('pq-play').on('postgres_changes', { event: '*', schema: 'public', table: 'pq_quizzes' }, function () { refresh(); }).subscribe();
   } catch (e) { /* polling is het vangnet */ }
 })();
 </script>
